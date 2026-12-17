@@ -1768,17 +1768,29 @@
     });
 
     const TEAMS_EVENT_OPTS = [
-      ['blocker', 'Blocker'],
-      ['comment', 'Komentar'],
-      ['cr', 'Change Request'],
-      ['status', 'Perubahan Status'],
-      ['task', 'Task / Ide Baru & Hapus'],
-      ['phase', 'Timeline & Phase'],
+      ['blocker', 'Blocker', 'Blocker baru & selesai'],
+      ['comment', 'Komentar', 'Diskusi / komentar di card'],
+      ['cr', 'Change Request', 'CR diajukan atau diputuskan'],
+      ['status', 'Pindah Kolom (Handoff)', 'Hanya saat masuk kolom yang dipilih di bawah'],
+      ['task', 'Task / Ide Baru & Hapus', 'Buat / hapus card & ide Backlog'],
+      ['phase', 'Timeline & Phase', 'Tanggal phase digeser, phase baru/hapus, atau scope dikunci'],
     ];
+    const projCols = (proj && Array.isArray(proj.columns) && proj.columns.length)
+      ? proj.columns
+      : (isEdit && S.tenant && S.tenant.slug === proj.slug ? boardCols() : DEFAULT_COLUMNS);
+    const silentDef = new Set(['backlog', 'todo', 'doing']);
     const existingTeams = (proj && proj.teamsWebhook) || {};
     const teamsEventsSet = new Set(
       Array.isArray(existingTeams.events) ? existingTeams.events : ['blocker', 'comment', 'cr', 'status'],
     );
+    const hasCustomStatusCols = Array.isArray(existingTeams.statusColumns);
+    const teamsStatusColsSet = new Set(
+      hasCustomStatusCols
+        ? existingTeams.statusColumns
+        : projCols.filter((c) => !silentDef.has(c.id)).map((c) => c.id),
+    );
+    let statusColsTouched = hasCustomStatusCols;
+
     const teamsEnabledIn = h('input', {
       type: 'checkbox',
       checked: Boolean(existingTeams.enabled && existingTeams.url),
@@ -1794,6 +1806,11 @@
         }
       },
     });
+    const curDebounce = Number.isFinite(Number(existingTeams.debounceSec)) ? Number(existingTeams.debounceSec) : 10;
+    const teamsDebounceIn = h('select', { class: 'teams-deb-sel', 'aria-label': 'Jeda anti-spam status' },
+      [[0, '0 dtk (Langsung)'], [5, '5 detik'], [10, '10 detik (Disarankan)'], [20, '20 detik'], [30, '30 detik']]
+        .map(([v, l]) => h('option', { value: String(v), selected: v === curDebounce }, l)));
+
     const teamsTestMsg = h('div', { class: 'small', hidden: true });
     const teamsTestBtn = isEdit ? h('button', {
       type: 'button',
@@ -1826,17 +1843,42 @@
       },
     }, 'Test Kirim ke Teams') : null;
 
+    const teamsColsSubBox = h('div', { class: 'teams-sub-box', hidden: !teamsEventsSet.has('status') },
+      h('div', { class: 'teams-sub-head' },
+        h('span', {}, 'Hanya notif saat card masuk kolom:'),
+        h('div', { class: 'teams-deb-wrap' },
+          h('span', { class: 'muted small' }, 'Debounce:'),
+          teamsDebounceIn)),
+      h('div', { class: 'teams-col-chips' },
+        projCols.map((c) => {
+          const cb = h('input', {
+            type: 'checkbox',
+            checked: teamsStatusColsSet.has(c.id),
+            onchange: (e) => {
+              statusColsTouched = true;
+              if (e.target.checked) teamsStatusColsSet.add(c.id);
+              else teamsStatusColsSet.delete(c.id);
+            },
+          });
+          return h('label', { class: 'teams-col-chip' },
+            cb,
+            h('span', { class: 'col-mgr-dot col-clr-' + (c.color || 'neutral') }),
+            h('span', {}, c.label));
+        })),
+      h('small', { class: 'muted' }, 'Jika card digeser beberapa kali cepat atau dikembalikan dalam masa debounce, hanya status akhirnya yang dikirim (tidak spam).'));
+
     const teamsEventChecks = h('div', { class: 'teams-events-grid' },
-      TEAMS_EVENT_OPTS.map(([evKey, evLbl]) => {
+      TEAMS_EVENT_OPTS.map(([evKey, evLbl, evHint]) => {
         const cb = h('input', {
           type: 'checkbox',
           checked: teamsEventsSet.has(evKey),
           onchange: (e) => {
             if (e.target.checked) teamsEventsSet.add(evKey);
             else teamsEventsSet.delete(evKey);
+            if (evKey === 'status') teamsColsSubBox.hidden = !e.target.checked;
           },
         });
-        return h('label', { class: 'teams-ev-item' }, cb, h('span', {}, evLbl));
+        return h('label', { class: 'teams-ev-item', title: evHint }, cb, h('span', {}, evLbl));
       }));
 
     const teamsSection = h('div', { class: 'teams-cfg-box' },
@@ -1848,10 +1890,11 @@
       h('label', { class: 'field' },
         h('span', {}, 'Webhook URL'),
         teamsUrlIn,
-        h('small', {}, 'Tempel URL dari Teams Workflows ("Post to a chat/channel when a webhook request is received").')),
+        h('small', {}, 'Tempel URL dari Teams Workflows ("Send webhook alerts to a chat / channel").')),
       h('div', { class: 'field' },
         h('span', {}, 'Kirim notifikasi untuk event:'),
         teamsEventChecks),
+      teamsColsSubBox,
       teamsTestMsg);
 
     const err = h('div', { class: 'form-err', hidden: true });
@@ -1879,6 +1922,8 @@
               enabled: teamsEnabledIn.checked,
               url: teamsUrlIn.value.trim(),
               events: Array.from(teamsEventsSet),
+              statusColumns: statusColsTouched ? Array.from(teamsStatusColsSet) : null,
+              debounceSec: Number(teamsDebounceIn.value) || 0,
               publicUrl: window.location.origin,
             },
           };

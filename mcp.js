@@ -696,7 +696,7 @@ function createMcpHandler(deps) {
             moveTask(t, want);
           } else if (want !== oldStatus) {
             moveTask(t, want);
-            addLog(`Status "${t.title}" diubah ke ${columnLabel(b, want)}`, user, t.id);
+            addLog(`Status "${t.title}" diubah ke ${columnLabel(b, want)}`, user, t.id, { prevStatus: oldStatus });
           } else if (a.assignees !== undefined) {
             addLog(`PIC "${t.title}" diperbarui: ${t.assignees.join(', ') || 'kosong'}`, user, t.id);
           } else if (a.due !== undefined) {
@@ -724,7 +724,7 @@ function createMcpHandler(deps) {
           const oldStatus = t.status;
           moveTask(t, a.status, Number.isInteger(a.index) ? a.index : undefined);
           if (a.status !== oldStatus) {
-            addLog(`Status "${t.title}" dipindah ke ${columnLabel(b, a.status)}`, user, t.id);
+            addLog(`Status "${t.title}" dipindah ke ${columnLabel(b, a.status)}`, user, t.id, { prevStatus: oldStatus });
           }
           await save(tenant.slug);
           return { ok: true, project: tenant.slug, task: t };

@@ -371,6 +371,33 @@ describe('Project Board — Security, Backlog, Soft-Delete, MCP & Concurrency', 
       assert.ok(JSON.stringify(blkCard.body).includes('Teams Alert Card'));
       assert.ok(JSON.stringify(blkCard.body).includes('Server staging down'));
       assert.equal(blkCard.actions[0].url, `https://board.kantor.test/main/card/${card.id}`);
+
+      // Test dynamic statusColumns + debounce (1s): accidental move & revert cancels silently; multi-step move sends 1 final card
+      await apiReq('PATCH', '/api/admin/tenants/main', adminAuth, {
+        teamsWebhook: {
+          enabled: true,
+          url: hookUrl,
+          events: ['blocker', 'comment', 'status'],
+          statusColumns: null, // Smart handoff: skip backlog/todo/doing, notify review/done/custom
+          debounceSec: 1,
+          publicUrl: 'https://board.kantor.test',
+        },
+      });
+      const countBeforeDeb = received.length;
+      // Move review -> doing -> review -> back to review? Start from review (current card status is review):
+      // Accidental move review -> done -> review within debounce should send 0 messages
+      await apiReq('POST', `/api/tasks/${card.id}/move`, adminAuth, { status: 'done' });
+      await apiReq('POST', `/api/tasks/${card.id}/move`, adminAuth, { status: 'review' });
+      await new Promise((r) => setTimeout(r, 1250));
+      assert.equal(received.length, countBeforeDeb, 'Reverted move within debounce should not notify');
+
+      // Multi-step move review -> doing (silent) -> done within debounce should send ONLY 1 card (Done)
+      await apiReq('POST', `/api/tasks/${card.id}/move`, adminAuth, { status: 'doing' });
+      await apiReq('POST', `/api/tasks/${card.id}/move`, adminAuth, { status: 'done' });
+      await new Promise((r) => setTimeout(r, 1250));
+      assert.equal(received.length, countBeforeDeb + 1, 'Multi-step move within debounce should send exactly 1 final card');
+      const finalCardStr = JSON.stringify(received[received.length - 1].attachments[0].content.body);
+      assert.ok(finalCardStr.includes('Done'));
     } finally {
       await new Promise((resolve) => mockServer.close(resolve));
     }

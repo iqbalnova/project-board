@@ -104,6 +104,8 @@ const todayStr = () => new Date().toISOString().slice(0, 10);
 /* ---------- database ---------- */
 const TEAMS_EVENTS = ['blocker', 'comment', 'cr', 'status', 'task', 'phase'];
 const DEFAULT_TEAMS_EVENTS = ['blocker', 'comment', 'cr', 'status'];
+const SILENT_DEFAULT_COLUMNS = new Set(['backlog', 'todo', 'doing']);
+const DEFAULT_TEAMS_DEBOUNCE_SEC = 10;
 
 function isPrivateOrLocalHost(hostname) {
   const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
@@ -129,7 +131,14 @@ function validateTeamsWebhookUrl(rawUrl) {
 
 function normalizeTeamsWebhook(raw, strict = false) {
   if (!raw || typeof raw !== 'object') {
-    return { url: '', enabled: false, events: [...DEFAULT_TEAMS_EVENTS], publicUrl: '' };
+    return {
+      url: '',
+      enabled: false,
+      events: [...DEFAULT_TEAMS_EVENTS],
+      statusColumns: null, // null = otomatis hanya kolom Handoff & Selesai (selain backlog/todo/doing)
+      debounceSec: DEFAULT_TEAMS_DEBOUNCE_SEC,
+      publicUrl: '',
+    };
   }
   let url = '';
   if (strict) {
@@ -140,12 +149,21 @@ function normalizeTeamsWebhook(raw, strict = false) {
   const events = Array.isArray(raw.events)
     ? Array.from(new Set(raw.events.filter((e) => TEAMS_EVENTS.includes(e))))
     : [...DEFAULT_TEAMS_EVENTS];
+  const statusColumns = Array.isArray(raw.statusColumns)
+    ? Array.from(new Set(raw.statusColumns.map((x) => colSlug(x)).filter(Boolean)))
+    : null;
+  const rawDeb = Number(raw.debounceSec);
+  const debounceSec = Number.isFinite(rawDeb)
+    ? Math.max(0, Math.min(60, Math.round(rawDeb)))
+    : DEFAULT_TEAMS_DEBOUNCE_SEC;
   let publicUrl = str(raw.publicUrl, 300).replace(/\/+$/, '');
   if (publicUrl && !/^https?:\/\//i.test(publicUrl)) publicUrl = '';
   return {
     url,
     enabled: Boolean(raw.enabled && url),
     events,
+    statusColumns,
+    debounceSec,
     publicUrl,
   };
 }
@@ -986,15 +1004,19 @@ async function postToTeamsWebhook(url, payload) {
   }
 }
 
-function dispatchTeamsNotification(tenantSlug, logEntry, task) {
+const teamsStatusTimers = new Map();
+
+function shouldNotifyStatusColumn(cfg, statusId) {
+  if (!statusId) return false;
+  if (Array.isArray(cfg.statusColumns)) {
+    return cfg.statusColumns.includes(statusId);
+  }
+  return !SILENT_DEFAULT_COLUMNS.has(statusId);
+}
+
+function sendTeamsCardNow(tenantSlug, cfg, logEntry, parsed, task) {
   const tenant = store.tenants[tenantSlug];
   if (!tenant || !tenant.board) return;
-  const cfg = tenant.board.teamsWebhook;
-  if (!cfg || !cfg.enabled || !cfg.url) return;
-  const parsed = parseLogEntry(logEntry, task, tenant.board);
-  const allowedEvents = Array.isArray(cfg.events) ? cfg.events : DEFAULT_TEAMS_EVENTS;
-  if (!allowedEvents.includes(parsed.kind)) return;
-
   const phase = task && Array.isArray(tenant.board.phases)
     ? tenant.board.phases.find((p) => p.id === task.phaseId)
     : null;
@@ -1007,15 +1029,61 @@ function dispatchTeamsNotification(tenantSlug, logEntry, task) {
     baseUrl: cfg.publicUrl || '',
     isTest: false,
   });
-
-  setImmediate(() => {
-    postToTeamsWebhook(cfg.url, payload).catch((err) => {
-      console.error(`[Teams Webhook] Gagal kirim notif untuk project "${tenantSlug}":`, err.message);
-    });
+  postToTeamsWebhook(cfg.url, payload).catch((err) => {
+    console.error(`[Teams Webhook] Gagal kirim notif untuk project "${tenantSlug}":`, err.message);
   });
 }
 
-function addLog(text, user, taskId = null) {
+function dispatchTeamsNotification(tenantSlug, logEntry, task, prevStatus = '') {
+  const tenant = store.tenants[tenantSlug];
+  if (!tenant || !tenant.board) return;
+  const cfg = tenant.board.teamsWebhook;
+  if (!cfg || !cfg.enabled || !cfg.url) return;
+  const parsed = parseLogEntry(logEntry, task, tenant.board);
+  const allowedEvents = Array.isArray(cfg.events) ? cfg.events : DEFAULT_TEAMS_EVENTS;
+  if (!allowedEvents.includes(parsed.kind)) return;
+
+  if (parsed.kind === 'status' && task && task.id) {
+    const debounceMs = Math.max(0, Math.min(60, Number.isFinite(cfg.debounceSec) ? cfg.debounceSec : DEFAULT_TEAMS_DEBOUNCE_SEC)) * 1000;
+    const key = `${tenantSlug}:${task.id}`;
+    const existing = teamsStatusTimers.get(key);
+    if (existing) clearTimeout(existing.timer);
+    const initialStatus = existing ? existing.initialStatus : (prevStatus || '');
+
+    if (debounceMs <= 0) {
+      teamsStatusTimers.delete(key);
+      if (initialStatus && task.status === initialStatus) return;
+      if (!shouldNotifyStatusColumn(cfg, task.status)) return;
+      setImmediate(() => sendTeamsCardNow(tenantSlug, cfg, logEntry, parsed, task));
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      teamsStatusTimers.delete(key);
+      const liveTenant = store.tenants[tenantSlug];
+      if (!liveTenant || !liveTenant.board) return;
+      const liveCfg = liveTenant.board.teamsWebhook;
+      if (!liveCfg || !liveCfg.enabled || !liveCfg.url) return;
+      const liveTask = (liveTenant.board.tasks || []).find((x) => x.id === task.id);
+      if (!liveTask) return;
+      if (initialStatus && liveTask.status === initialStatus) return;
+      if (!shouldNotifyStatusColumn(liveCfg, liveTask.status)) return;
+      const finalParsed = {
+        ...parsed,
+        toStatus: liveTask.status,
+        detail: columnLabel(liveTenant.board, liveTask.status),
+      };
+      sendTeamsCardNow(tenantSlug, liveCfg, logEntry, finalParsed, liveTask);
+    }, debounceMs);
+    if (timer.unref) timer.unref();
+    teamsStatusTimers.set(key, { initialStatus, timer });
+    return;
+  }
+
+  setImmediate(() => sendTeamsCardNow(tenantSlug, cfg, logEntry, parsed, task));
+}
+
+function addLog(text, user, taskId = null, meta = null) {
   const ctx = getCtx();
   const board = getBoard();
   const actor = user || ctx.user || '';
@@ -1036,7 +1104,7 @@ function addLog(text, user, taskId = null) {
   };
   board.log.unshift(entry);
   if (board.log.length > LOG_LIMIT) board.log.length = LOG_LIMIT;
-  dispatchTeamsNotification(ctx.tenantSlug, entry, task);
+  dispatchTeamsNotification(ctx.tenantSlug, entry, task, meta && meta.prevStatus ? meta.prevStatus : '');
 }
 
 /* ---------- auth, role & tenant access helper ---------- */
@@ -1431,6 +1499,7 @@ function buildAdminOverview() {
       name: t.name,
       desc: (t.board && t.board.projectDesc) || '',
       links: (t.board && t.board.projectLinks) || [],
+      columns: boardColumns(t.board),
       teamsWebhook: normalizeTeamsWebhook(t.board && t.board.teamsWebhook, false),
       createdAt: t.createdAt,
       phasesCount: (t.board.phases || []).length,
@@ -2213,7 +2282,7 @@ route('PATCH', '/api/tasks/:id', ({ params, body, user }) => {
     moveTask(t, want);
   } else if (want !== oldStatus) {
     moveTask(t, want);
-    addLog(`Status "${t.title}" diubah ke ${columnLabel(board, want)}`, user, t.id);
+    addLog(`Status "${t.title}" diubah ke ${columnLabel(board, want)}`, user, t.id, { prevStatus: oldStatus });
   } else if (body.assignees !== undefined) {
     addLog(`PIC "${t.title}" diperbarui: ${t.assignees.join(', ') || 'kosong'}`, user, t.id);
   } else if (body.due !== undefined) {
@@ -2236,7 +2305,7 @@ route('POST', '/api/tasks/:id/move', ({ params, body, user }) => {
   const oldStatus = t.status;
   moveTask(t, body.status, body.index);
   if (body.status !== oldStatus) {
-    addLog(`Status "${t.title}" dipindah ke ${columnLabel(board, body.status)}`, user, t.id);
+    addLog(`Status "${t.title}" dipindah ke ${columnLabel(board, body.status)}`, user, t.id, { prevStatus: oldStatus });
   }
   return saved(user);
 });

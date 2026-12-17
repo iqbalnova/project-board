@@ -1991,6 +1991,62 @@ select.scope-status-sel.col-clr-rose { color: #be123c; background-color: #fff1f2
 .teams-ev-item input { margin: 0; }
 .teams-test-ok { color: var(--done); font-weight: 500; }
 .teams-test-err { color: var(--bad); font-weight: 500; }
+.teams-sub-box {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 9px 10px;
+  background: var(--panel);
+  display: grid;
+  gap: 8px;
+}
+.teams-sub-box[hidden] { display: none; }
+.teams-sub-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-sec);
+}
+.teams-deb-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.teams-deb-sel {
+  width: auto;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  height: 24px;
+}
+.teams-col-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.teams-col-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: var(--panel-subtle);
+  font-size: 11.5px;
+  color: var(--text-sec);
+  cursor: pointer;
+  user-select: none;
+}
+.teams-col-chip input { margin: 0; }
+.teams-col-chip:has(input:checked) {
+  border-color: var(--line-strong);
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 500;
+}
 
 /* ======================= ACCOUNT & MCP SLIDE-OVER SHEET ======================= */
 .account-sheet[hidden] { display: none; }
