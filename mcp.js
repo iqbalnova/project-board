@@ -38,7 +38,7 @@ const TOOLS = [
       properties: {
         project: { type: 'string', description: 'Slug atau nama project.' },
         phaseId: { type: 'string', description: 'Filter berdasarkan ID phase.' },
-        status: { type: 'string', enum: ['backlog', 'todo', 'doing', 'review', 'done'], description: 'Filter status kolom Kanban.' },
+        status: { type: 'string', description: 'Filter status/ID kolom Kanban (mis. backlog, todo, doing, be-ready, fe-ready, review, done).' },
         assignee: { type: 'string', description: 'Filter berdasarkan nama PIC/assignee.' },
         priority: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Filter prioritas.' },
         hasBlocker: { type: 'boolean', description: 'Jika true, hanya tampilkan task yang memiliki blocker aktif.' },
@@ -70,7 +70,7 @@ const TOOLS = [
         project: { type: 'string', description: 'Slug atau nama project.' },
         phaseId: { type: 'string', description: 'ID phase tujuan.' },
         title: { type: 'string', description: 'Judul task / ide.' },
-        status: { type: 'string', enum: ['backlog', 'todo', 'doing', 'review', 'done'], description: 'Kolom awal (default: "todo", gunakan "backlog" untuk ide).' },
+        status: { type: 'string', description: 'ID kolom Kanban awal (default: "todo", gunakan "backlog" untuk ide, atau ID kolom custom seperti "be-ready").' },
         desc: { type: 'string', description: 'Deskripsi / spesifikasi task.' },
         priority: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Prioritas (default: "medium").' },
         assignees: { type: 'array', items: { type: 'string' }, description: 'Daftar username PIC.' },
@@ -103,7 +103,7 @@ const TOOLS = [
         expectedUpdatedAt: { type: 'string', description: 'Opsional: nilai updatedAt terakhir dari get_task untuk mencegah lost update (return error jika sudah berubah).' },
         title: { type: 'string' },
         desc: { type: 'string' },
-        status: { type: 'string', enum: ['backlog', 'todo', 'doing', 'review', 'done'] },
+        status: { type: 'string', description: 'ID kolom Kanban tujuan (cek daftar columns di get_project_summary).' },
         priority: { type: 'string', enum: ['low', 'medium', 'high'] },
         phaseId: { type: 'string', description: 'Pindah ke phase lain.' },
         assignees: { type: 'array', items: { type: 'string' } },
@@ -127,13 +127,13 @@ const TOOLS = [
   },
   {
     name: 'move_task',
-    description: 'Pindahkan task ke kolom status Kanban tertentu (backlog, todo, doing, review, done) dan opsional urutan index-nya.',
+    description: 'Pindahkan task ke kolom status Kanban tertentu (termasuk kolom custom seperti be-ready, fe-ready, design-ready) dan opsional urutan index-nya.',
     inputSchema: {
       type: 'object',
       properties: {
         project: { type: 'string', description: 'Slug atau nama project.' },
         taskId: { type: 'string', description: 'ID task.' },
-        status: { type: 'string', enum: ['backlog', 'todo', 'doing', 'review', 'done'] },
+        status: { type: 'string', description: 'ID kolom Kanban tujuan (cek daftar columns di get_project_summary).' },
         index: { type: 'integer', minimum: 0, description: 'Posisi urutan di kolom tujuan (opsional).' },
       },
       required: ['taskId', 'status'],
@@ -358,11 +358,35 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'manage_columns',
+    description: 'Kelola kolom Kanban custom per project: tambah kolom baru (mis. "Design Ready", "BE Ready", "FE Ready"), atau hapus kolom custom.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: { type: 'string', description: 'Slug atau nama project.' },
+        action: { type: 'string', enum: ['add', 'delete'], description: 'Aksi: "add" untuk tambah kolom baru, "delete" untuk hapus kolom custom.' },
+        label: { type: 'string', description: 'Nama kolom baru (wajib untuk action="add", mis. "BE Ready").' },
+        color: { type: 'string', enum: ['muted', 'neutral', 'blue', 'violet', 'amber', 'green', 'rose'], description: 'Warna aksen kolom (opsional).' },
+        afterId: { type: 'string', description: 'ID kolom patokan agar kolom baru disisipkan tepat setelahnya (opsional).' },
+        columnId: { type: 'string', description: 'ID kolom yang akan dihapus (wajib untuk action="delete").' },
+        moveTo: { type: 'string', description: 'ID kolom tujuan untuk card di kolom yang dihapus (default: "todo").' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function createMcpHandler(deps) {
   const {
-    TASK_STATUS,
+    COLUMN_COLORS,
+    MAX_COLUMNS,
+    colSlug,
+    normalizeColumns,
+    boardColumns,
+    isValidStatus,
+    columnLabel,
     HttpError,
     bad,
     conflict,
@@ -514,12 +538,13 @@ function createMcpHandler(deps) {
       case 'get_project_summary': {
         return runInTenant(user, agentName, a.project, false, (tenant) => {
           const b = getBoard();
+          const cols = boardColumns(b);
           const phasesList = sortedPhases();
           const phaseNameMap = new Map(phasesList.map((p) => [p.id, p.name]));
-          const byStatus = { backlog: 0, todo: 0, doing: 0, review: 0, done: 0 };
+          const byStatus = Object.fromEntries(cols.map((c) => [c.id, 0]));
           const activeBlockers = [];
           for (const t of b.tasks) {
-            if (byStatus[t.status] !== undefined) byStatus[t.status]++;
+            byStatus[t.status] = (byStatus[t.status] || 0) + 1;
             if (Array.isArray(t.blockers) && t.blockers.length) {
               for (const blk of t.blockers) {
                 activeBlockers.push({
@@ -542,6 +567,7 @@ function createMcpHandler(deps) {
               links: b.projectLinks || [],
               members: usersForTenant(tenant.slug),
             },
+            columns: cols,
             countsByStatus: byStatus,
             phases: phasesList.map((p) => {
               const pTasks = b.tasks.filter((t) => t.phaseId === p.id);
@@ -621,7 +647,7 @@ function createMcpHandler(deps) {
         return runInTenant(user, agentName, a.project, true, async (tenant) => {
           const b = getBoard();
           const phase = mustPhase(a.phaseId);
-          const st = TASK_STATUS.includes(a.status) ? a.status : 'todo';
+          const st = isValidStatus(b, a.status) ? a.status : 'todo';
           if (phase.locked && st !== 'backlog') {
             throw conflict(`Scope "${phase.name}" sudah terkunci. Gunakan create_change_request atau masukkan sebagai status "backlog".`);
           }
@@ -650,6 +676,7 @@ function createMcpHandler(deps) {
 
       case 'update_task': {
         return runInTenant(user, agentName, a.project, true, async (tenant) => {
+          const b = getBoard();
           const t = mustTask(a.taskId);
           if (typeof a.expectedUpdatedAt === 'string' && a.expectedUpdatedAt && t.updatedAt && a.expectedUpdatedAt !== t.updatedAt) {
             throw conflict(`Konflik pembaruan: task "${t.title}" sudah diubah pada ${t.updatedAt} (oleh ${t.updatedBy || 'user lain'}). Panggil get_task untuk mengambil versi terbaru.`);
@@ -657,7 +684,7 @@ function createMcpHandler(deps) {
           const oldStatus = t.status;
           const oldTitle = t.title;
           Object.assign(t, taskFields(a, t));
-          const want = TASK_STATUS.includes(a.status) ? a.status : t.status;
+          const want = isValidStatus(b, a.status) ? a.status : t.status;
           if (a.phaseId && a.phaseId !== t.phaseId) {
             const to = mustPhase(a.phaseId);
             if (to.locked && want !== 'backlog') {
@@ -669,7 +696,7 @@ function createMcpHandler(deps) {
             moveTask(t, want);
           } else if (want !== oldStatus) {
             moveTask(t, want);
-            addLog(`Status "${t.title}" diubah ke ${want.toUpperCase()}`, user, t.id);
+            addLog(`Status "${t.title}" diubah ke ${columnLabel(b, want)}`, user, t.id);
           } else if (a.assignees !== undefined) {
             addLog(`PIC "${t.title}" diperbarui: ${t.assignees.join(', ') || 'kosong'}`, user, t.id);
           } else if (a.due !== undefined) {
@@ -689,12 +716,15 @@ function createMcpHandler(deps) {
 
       case 'move_task': {
         return runInTenant(user, agentName, a.project, true, async (tenant) => {
+          const b = getBoard();
           const t = mustTask(a.taskId);
-          if (!TASK_STATUS.includes(a.status)) throw bad('Status tidak valid');
+          if (!isValidStatus(b, a.status)) {
+            throw bad(`Status "${a.status}" tidak valid. Kolom tersedia: ${boardColumns(b).map((c) => c.id).join(', ')}`);
+          }
           const oldStatus = t.status;
           moveTask(t, a.status, Number.isInteger(a.index) ? a.index : undefined);
           if (a.status !== oldStatus) {
-            addLog(`Status "${t.title}" dipindah ke ${a.status.toUpperCase()}`, user, t.id);
+            addLog(`Status "${t.title}" dipindah ke ${columnLabel(b, a.status)}`, user, t.id);
           }
           await save(tenant.slug);
           return { ok: true, project: tenant.slug, task: t };
@@ -981,6 +1011,50 @@ function createMcpHandler(deps) {
           const res = restoreTrashItem(a.trashId, user);
           await save(tenant.slug);
           return { ok: true, project: tenant.slug, ...res };
+        });
+      }
+
+      case 'manage_columns': {
+        return runInTenant(user, agentName, a.project, true, async (tenant) => {
+          const b = getBoard();
+          b.columns = normalizeColumns(b.columns);
+          if (a.action === 'add') {
+            if (b.columns.length >= MAX_COLUMNS) throw bad(`Maksimal ${MAX_COLUMNS} kolom per project`);
+            const label = str(a.label, 40);
+            if (!label) throw bad('Parameter "label" wajib diisi');
+            let baseId = colSlug(label) || 'col';
+            let id = baseId;
+            let n = 2;
+            while (b.columns.some((c) => c.id === id)) id = `${baseId}-${n++}`;
+            const color = COLUMN_COLORS.includes(a.color) ? a.color : 'violet';
+            const col = { id, label, color, kind: 'active' };
+            const afterIdx = a.afterId ? b.columns.findIndex((c) => c.id === a.afterId) : -1;
+            const doneIdx = b.columns.findIndex((c) => c.id === 'done');
+            const insertAt = afterIdx >= 0 ? afterIdx + 1 : (doneIdx >= 0 ? doneIdx : b.columns.length);
+            b.columns.splice(insertAt, 0, col);
+            addLog(`Kolom Kanban "${col.label}" ditambahkan`, user);
+            await save(tenant.slug);
+            return { ok: true, project: tenant.slug, column: col, columns: b.columns };
+          }
+          if (a.action === 'delete') {
+            const id = str(a.columnId, 40);
+            if (!id) throw bad('Parameter "columnId" wajib diisi');
+            if (id === 'backlog' || id === 'todo' || id === 'done') {
+              throw bad('Kolom utama (backlog, todo, done) tidak dapat dihapus');
+            }
+            const target = b.columns.find((c) => c.id === id);
+            if (!target) throw notFound(`Kolom "${id}" tidak ditemukan`);
+            const fallback = (a.moveTo && a.moveTo !== id && isValidStatus(b, a.moveTo)) ? a.moveTo : 'todo';
+            let moved = 0;
+            for (const t of b.tasks) {
+              if (t.status === id) { t.status = fallback; moved++; }
+            }
+            b.columns = b.columns.filter((c) => c.id !== id);
+            addLog(`Kolom Kanban "${target.label}" dihapus${moved ? ` (${moved} card dipindah ke ${columnLabel(b, fallback)})` : ''}`, user);
+            await save(tenant.slug);
+            return { ok: true, project: tenant.slug, deletedColumnId: id, movedTasks: moved, columns: b.columns };
+          }
+          throw bad('Action tidak valid (gunakan "add" atau "delete")');
         });
       }
 

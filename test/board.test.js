@@ -222,7 +222,7 @@ describe('Project Board — Security, Backlog, Soft-Delete, MCP & Concurrency', 
     assert.equal(nInit.status, 202);
 
     const tools = await mcpReq(dev2Key, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, sid);
-    assert.equal(tools.data.result.tools.length, 22);
+    assert.equal(tools.data.result.tools.length, 23);
 
     // Tenant isolation
     const projs = JSON.parse((await mcpReq(dev2Key, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_projects', arguments: {} } }, sid)).data.result.content[0].text);
@@ -374,6 +374,44 @@ describe('Project Board — Security, Backlog, Soft-Delete, MCP & Concurrency', 
     } finally {
       await new Promise((resolve) => mockServer.close(resolve));
     }
+  });
+
+  it('supports custom Kanban columns (BE Ready, FE Ready, Design Ready) via REST & MCP and migrates cards on column delete', async () => {
+    const adminAuth = basic('admin', 'admin-secret');
+    // Add BE Ready & Design Ready via REST
+    const addBe = await apiReq('POST', '/api/columns', adminAuth, { label: 'BE Ready', color: 'violet', afterId: 'doing' });
+    assert.equal(addBe.status, 200);
+    assert.ok(addBe.data.columns.some((c) => c.id === 'be-ready' && c.label === 'BE Ready'));
+
+    const addFe = await apiReq('POST', '/api/columns', adminAuth, { label: 'FE Ready', color: 'blue', afterId: 'be-ready' });
+    assert.equal(addFe.status, 200);
+    assert.ok(addFe.data.columns.some((c) => c.id === 'fe-ready' && c.label === 'FE Ready'));
+
+    // Create task directly in BE Ready and move to FE Ready
+    const phaseId = addFe.data.phases[0].id;
+    const tBe = await apiReq('POST', '/api/tasks', adminAuth, { phaseId, title: 'API Payment', status: 'be-ready' });
+    assert.equal(tBe.status, 200);
+    const card = tBe.data.tasks.find((t) => t.title === 'API Payment');
+    assert.equal(card.status, 'be-ready');
+
+    const mvFe = await apiReq('POST', `/api/tasks/${card.id}/move`, adminAuth, { status: 'fe-ready' });
+    assert.equal(mvFe.status, 200);
+    assert.equal(mvFe.data.tasks.find((t) => t.id === card.id).status, 'fe-ready');
+
+    // Notification parses custom column cleanly
+    const notifs = await apiReq('GET', '/api/notifications?scope=project&kind=status', adminAuth);
+    const mvLog = notifs.data.items.find((x) => x.target === 'API Payment' && x.toStatus === 'fe-ready');
+    assert.ok(mvLog && mvLog.detail === 'FE Ready');
+
+    // Core columns cannot be deleted
+    const delCore = await apiReq('DELETE', '/api/columns/todo', adminAuth, {});
+    assert.equal(delCore.status, 400);
+
+    // Deleting FE Ready safely moves card back to todo
+    const delFe = await apiReq('DELETE', '/api/columns/fe-ready', adminAuth, { moveTo: 'todo' });
+    assert.equal(delFe.status, 200);
+    assert.ok(!delFe.data.columns.some((c) => c.id === 'fe-ready'));
+    assert.equal(delFe.data.tasks.find((t) => t.id === card.id).status, 'todo');
   });
 
   it('rate limits brute-force login attempts with 429', async () => {

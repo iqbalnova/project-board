@@ -72,6 +72,15 @@ const SECRET_SEED = [
 const TOKEN_SECRET = crypto.createHash('sha256').update(SECRET_SEED).digest();
 
 const TASK_STATUS = ['backlog', 'todo', 'doing', 'review', 'done'];
+const COLUMN_COLORS = ['muted', 'neutral', 'blue', 'violet', 'amber', 'green', 'rose'];
+const MAX_COLUMNS = 12;
+const DEFAULT_COLUMNS = [
+  { id: 'backlog', label: 'Backlog', color: 'muted', kind: 'backlog' },
+  { id: 'todo', label: 'To Do', color: 'neutral', kind: 'active' },
+  { id: 'doing', label: 'In Progress', color: 'blue', kind: 'active' },
+  { id: 'review', label: 'Review', color: 'amber', kind: 'active' },
+  { id: 'done', label: 'Done', color: 'green', kind: 'done' },
+];
 const PRIORITY = ['low', 'medium', 'high'];
 const PHASE_STATUS = ['planned', 'active', 'done'];
 
@@ -141,6 +150,49 @@ function normalizeTeamsWebhook(raw, strict = false) {
   };
 }
 
+function colSlug(s) {
+  return String(s || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
+}
+
+function normalizeColumns(raw) {
+  const list = Array.isArray(raw) && raw.length ? raw : DEFAULT_COLUMNS;
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const id = colSlug(item.id || item.label);
+    const label = str(item.label, 40) || id;
+    if (!id || !label || seen.has(id)) continue;
+    seen.add(id);
+    const kind = id === 'backlog' ? 'backlog' : (id === 'done' ? 'done' : 'active');
+    const defCol = DEFAULT_COLUMNS.find((c) => c.id === id);
+    const color = COLUMN_COLORS.includes(item.color) ? item.color : (defCol ? defCol.color : 'violet');
+    out.push({ id, label, color, kind });
+    if (out.length >= MAX_COLUMNS) break;
+  }
+  if (!seen.has('backlog')) out.unshift({ ...DEFAULT_COLUMNS[0] });
+  if (!seen.has('todo')) {
+    const idxB = out.findIndex((c) => c.id === 'backlog');
+    out.splice(idxB + 1, 0, { ...DEFAULT_COLUMNS[1] });
+  }
+  if (!seen.has('done')) out.push({ ...DEFAULT_COLUMNS[4] });
+  return out;
+}
+
+function boardColumns(board) {
+  if (!board || !Array.isArray(board.columns) || !board.columns.length) return DEFAULT_COLUMNS;
+  return board.columns;
+}
+
+function isValidStatus(board, st) {
+  return typeof st === 'string' && boardColumns(board).some((c) => c.id === st);
+}
+
+function columnLabel(board, st) {
+  const found = boardColumns(board).find((c) => c.id === st);
+  return found ? found.label : (STATUS_NAME_ID[st] || st || '');
+}
+
 function seed() {
   const t = todayStr();
   return {
@@ -148,6 +200,7 @@ function seed() {
     projectDesc: '',
     projectLinks: [],
     teamsWebhook: normalizeTeamsWebhook(null),
+    columns: DEFAULT_COLUMNS.map((c) => ({ ...c })),
     phases: [{ id: uid(), name: 'Phase 1', goal: '', start: t, end: addDays(t, 13), status: 'active', locked: false, approvedAt: null, baselineCount: 0 }],
     tasks: [], changes: [], log: [], trash: [],
   };
@@ -166,6 +219,8 @@ function normalize(d) {
       locked: !!p.locked, approvedAt: p.approvedAt || null, baselineCount: Number.isInteger(p.baselineCount) ? p.baselineCount : 0,
     };
   });
+  const columns = normalizeColumns(d.columns);
+  const validColIds = new Set(columns.map((c) => c.id));
   const ids = new Set(phases.map((p) => p.id));
   const tasks = (d.tasks || []).map((t, i) => {
     if (!t || !t.id || !str(t.title) || !ids.has(t.phaseId)) throw new Error(`task #${i + 1} tidak valid`);
@@ -212,7 +267,7 @@ function normalize(d) {
       id: String(t.id), phaseId: t.phaseId, title: str(t.title, 200), desc: str(t.desc, 4000),
       blockers,
       links, comments,
-      status: TASK_STATUS.includes(t.status) ? t.status : 'todo',
+      status: validColIds.has(t.status) ? t.status : 'todo',
       priority: PRIORITY.includes(t.priority) ? t.priority : 'medium',
       assignees,
       assignee: assignees.join(', '),
@@ -278,7 +333,7 @@ function normalize(d) {
         }))
     : [];
   const teamsWebhook = normalizeTeamsWebhook(d.teamsWebhook, false);
-  return { rev: Number.isInteger(d.rev) ? d.rev : 1, projectDesc, projectLinks, teamsWebhook, phases, tasks, changes, log, trash };
+  return { rev: Number.isInteger(d.rev) ? d.rev : 1, projectDesc, projectLinks, teamsWebhook, columns, phases, tasks, changes, log, trash };
 }
 
 const RESERVED_SLUGS = new Set(['api', 'mcp', 'card', 'kanban', 'timeline', 'healthz', 'login', 'logout', 'admin']);
@@ -857,7 +912,7 @@ function buildTeamsAdaptiveCard({ tenant, logEntry, parsed, task, phaseName, bas
         {
           type: 'TextBlock',
           text: parsed.kind === 'status' && parsed.toStatus
-            ? `Status baru: **${STATUS_NAME_ID[parsed.toStatus] || parsed.detail}**`
+            ? `Status baru: **${columnLabel(tenant.board, parsed.toStatus) || parsed.detail}**`
             : detailText,
           wrap: true,
         },
@@ -868,7 +923,7 @@ function buildTeamsAdaptiveCard({ tenant, logEntry, parsed, task, phaseName, bas
   const facts = [];
   if (phaseName) facts.push({ title: 'Phase', value: phaseName });
   if (task && task.status && parsed.kind !== 'status') {
-    facts.push({ title: 'Status', value: STATUS_NAME_ID[task.status] || task.status });
+    facts.push({ title: 'Status', value: columnLabel(tenant.board, task.status) });
   }
   const pics = (task && Array.isArray(task.assignees) && task.assignees.length)
     ? task.assignees
@@ -936,7 +991,7 @@ function dispatchTeamsNotification(tenantSlug, logEntry, task) {
   if (!tenant || !tenant.board) return;
   const cfg = tenant.board.teamsWebhook;
   if (!cfg || !cfg.enabled || !cfg.url) return;
-  const parsed = parseLogEntry(logEntry, task);
+  const parsed = parseLogEntry(logEntry, task, tenant.board);
   const allowedEvents = Array.isArray(cfg.events) ? cfg.events : DEFAULT_TEAMS_EVENTS;
   if (!allowedEvents.includes(parsed.kind)) return;
 
@@ -1277,7 +1332,7 @@ function taskFields(b, base = {}) {
 
 function newTask(phase, fields, status, extra = {}) {
   const board = getBoard();
-  const st = TASK_STATUS.includes(status) ? status : 'todo';
+  const st = isValidStatus(board, status) ? status : 'todo';
   board.tasks.filter((x) => x.phaseId === phase.id && x.status === st).forEach((x) => { x.order = (x.order || 0) + 1; });
   const t = { id: uid(), phaseId: phase.id, ...fields, status: st, origin: 'baseline', crId: null, createdAt: now(), updatedAt: now(), order: 0, ...extra };
   stampTaskTouch(t, true);
@@ -1411,7 +1466,7 @@ const STATUS_NAME_ID = {
   done: 'Done',
 };
 
-function parseLogEntry(l, task = null) {
+function parseLogEntry(l, task = null, board = null) {
   const rawText = String((l && l.text) || '').trim();
   // Ekstrak aktor dari suffix "(oleh user ...)" jika l.by kosong
   let actor = (l && l.by) || '';
@@ -1445,13 +1500,16 @@ function parseLogEntry(l, task = null) {
     action = 'menyelesaikan blocker di';
     target = m[1];
     detail = 'Blocker ditandai selesai';
-  } else if ((m = clean.match(/^Status "([^"]+)" (?:dipindah|diubah) ke ([A-Z_]+)$/i))) {
+  } else if ((m = clean.match(/^Status "([^"]+)" (?:dipindah|diubah) ke (.+)$/i))) {
     kind = 'status';
-    const stKey = m[2].toLowerCase();
+    const rawSt = m[2].trim();
+    const stLower = rawSt.toLowerCase();
+    const cols = boardColumns(board);
+    const matchedCol = cols.find((c) => c.id === stLower || c.label.toLowerCase() === stLower);
     action = 'memindahkan status ke';
     target = m[1];
-    toStatus = TASK_STATUS.includes(stKey) ? stKey : '';
-    detail = STATUS_NAME_ID[stKey] || m[2];
+    toStatus = matchedCol ? matchedCol.id : (TASK_STATUS.includes(stLower) ? stLower : colSlug(rawSt));
+    detail = matchedCol ? matchedCol.label : (STATUS_NAME_ID[stLower] || rawSt);
   } else if ((m = clean.match(/^PIC "([^"]+)" diperbarui:\s*(.+)$/))) {
     kind = 'task';
     action = 'mengubah PIC';
@@ -1546,7 +1604,7 @@ route('GET', '/api/rev', () => {
   let enrichedLatest = latest;
   if (latest) {
     const task = latest.taskId && b && Array.isArray(b.tasks) ? b.tasks.find((x) => x.id === latest.taskId) : null;
-    const p = parseLogEntry(latest, task);
+    const p = parseLogEntry(latest, task, b);
     enrichedLatest = {
       ...latest,
       by: p.actor || latest.by || '',
@@ -1584,7 +1642,7 @@ function queryNotifications({ user, scope = 'project', kind = 'all', q = '', lim
 
     for (const l of logs) {
       const task = l.taskId ? taskMap.get(l.taskId) : null;
-      const parsed = parseLogEntry(l, task);
+      const parsed = parseLogEntry(l, task, tBoard);
       const pics = Array.from(new Set([
         ...(Array.isArray(l.assignees) ? l.assignees : []),
         ...(task && Array.isArray(task.assignees) ? task.assignees : []),
@@ -1997,7 +2055,7 @@ route('POST', '/api/reset', ({ body, user }) => {
     getCtx().board = nextBoard;
     addLog('Database project di-reset ke data awal (Phase 1)', user);
   } else {
-    nextBoard = { rev, projectDesc: '', projectLinks: [], phases: [], tasks: [], changes: [], log: [], trash: [] };
+    nextBoard = { rev, projectDesc: '', projectLinks: [], teamsWebhook: normalizeTeamsWebhook(null), columns: DEFAULT_COLUMNS.map((c) => ({ ...c })), phases: [], tasks: [], changes: [], log: [], trash: [] };
     store.tenants[slug].board = nextBoard;
     getCtx().board = nextBoard;
     addLog('Database project dikosongkan (Clear DB)', user);
@@ -2056,10 +2114,78 @@ route('POST', '/api/phases/:id/lock', ({ params, body, user }) => {
   return saved(user);
 });
 
+/* kanban columns (customizable per project) */
+route('POST', '/api/columns', ({ body, user }) => {
+  const board = getBoard();
+  board.columns = normalizeColumns(board.columns);
+  if (board.columns.length >= MAX_COLUMNS) throw bad(`Maksimal ${MAX_COLUMNS} kolom per project`);
+  const label = str(body.label, 40);
+  if (!label) throw bad('Nama kolom wajib diisi');
+  let baseId = colSlug(body.id || label) || 'col';
+  let id = baseId;
+  let n = 2;
+  while (board.columns.some((c) => c.id === id)) id = `${baseId}-${n++}`;
+  const color = COLUMN_COLORS.includes(body.color) ? body.color : 'violet';
+  const col = { id, label, color, kind: 'active' };
+
+  if (body.afterId) {
+    const idx = board.columns.findIndex((c) => c.id === body.afterId);
+    if (idx >= 0) board.columns.splice(idx + 1, 0, col);
+    else {
+      const doneIdx = board.columns.findIndex((c) => c.id === 'done');
+      board.columns.splice(doneIdx >= 0 ? doneIdx : board.columns.length, 0, col);
+    }
+  } else {
+    const doneIdx = board.columns.findIndex((c) => c.id === 'done');
+    board.columns.splice(doneIdx >= 0 ? doneIdx : board.columns.length, 0, col);
+  }
+  addLog(`Kolom Kanban "${col.label}" ditambahkan`, user);
+  return saved(user);
+});
+
+route('PATCH', '/api/columns', ({ body, user }) => {
+  const board = getBoard();
+  if (!Array.isArray(body.columns) || !body.columns.length) throw bad('Daftar kolom tidak valid');
+  const nextCols = normalizeColumns(body.columns);
+  const validIds = new Set(nextCols.map((c) => c.id));
+  // Pastikan tidak ada task yang kehilangan kolom valid
+  for (const t of board.tasks) {
+    if (!validIds.has(t.status)) t.status = 'todo';
+  }
+  board.columns = nextCols;
+  addLog('Susunan kolom Kanban diperbarui', user);
+  return saved(user);
+});
+
+route('DELETE', '/api/columns/:id', ({ params, body, user }) => {
+  const board = getBoard();
+  board.columns = normalizeColumns(board.columns);
+  const id = params.id;
+  if (id === 'backlog' || id === 'todo' || id === 'done') {
+    throw bad('Kolom utama (Backlog, To Do, Done) tidak dapat dihapus');
+  }
+  const target = board.columns.find((c) => c.id === id);
+  if (!target) throw notFound('Kolom tidak ditemukan');
+  const fallback = (body && typeof body.moveTo === 'string' && body.moveTo !== id && isValidStatus(board, body.moveTo))
+    ? body.moveTo
+    : 'todo';
+  let moved = 0;
+  for (const t of board.tasks) {
+    if (t.status === id) {
+      t.status = fallback;
+      moved++;
+    }
+  }
+  board.columns = board.columns.filter((c) => c.id !== id);
+  addLog(`Kolom Kanban "${target.label}" dihapus${moved ? ` (${moved} card dipindah ke ${columnLabel(board, fallback)})` : ''}`, user);
+  return saved(user);
+});
+
 /* tasks */
 route('POST', '/api/tasks', ({ body, user }) => {
+  const board = getBoard();
   const phase = mustPhase(body.phaseId);
-  const st = TASK_STATUS.includes(body.status) ? body.status : 'todo';
+  const st = isValidStatus(board, body.status) ? body.status : 'todo';
   if (phase.locked && st !== 'backlog') throw conflict(`Scope "${phase.name}" sudah terkunci. Ajukan sebagai Change Request.`);
   const t = newTask(phase, taskFields(body), st);
   addLog(st === 'backlog'
@@ -2069,6 +2195,7 @@ route('POST', '/api/tasks', ({ body, user }) => {
 });
 
 route('PATCH', '/api/tasks/:id', ({ params, body, user }) => {
+  const board = getBoard();
   const t = mustTask(params.id);
   if (typeof body.expectedUpdatedAt === 'string' && body.expectedUpdatedAt && t.updatedAt && body.expectedUpdatedAt !== t.updatedAt) {
     throw conflict('Task ini baru saja diubah oleh pengguna/agent lain. Muat ulang data terbaru sebelum menyimpan.');
@@ -2076,7 +2203,7 @@ route('PATCH', '/api/tasks/:id', ({ params, body, user }) => {
   const oldStatus = t.status;
   const oldTitle = t.title;
   Object.assign(t, taskFields(body, t));
-  const want = TASK_STATUS.includes(body.status) ? body.status : t.status;
+  const want = isValidStatus(board, body.status) ? body.status : t.status;
   if (body.phaseId && body.phaseId !== t.phaseId) {
     const to = mustPhase(body.phaseId);
     if (to.locked && want !== 'backlog') throw conflict(`Scope "${to.name}" sudah terkunci. Ajukan sebagai Change Request.`);
@@ -2086,7 +2213,7 @@ route('PATCH', '/api/tasks/:id', ({ params, body, user }) => {
     moveTask(t, want);
   } else if (want !== oldStatus) {
     moveTask(t, want);
-    addLog(`Status "${t.title}" diubah ke ${want.toUpperCase()}`, user, t.id);
+    addLog(`Status "${t.title}" diubah ke ${columnLabel(board, want)}`, user, t.id);
   } else if (body.assignees !== undefined) {
     addLog(`PIC "${t.title}" diperbarui: ${t.assignees.join(', ') || 'kosong'}`, user, t.id);
   } else if (body.due !== undefined) {
@@ -2103,12 +2230,13 @@ route('PATCH', '/api/tasks/:id', ({ params, body, user }) => {
 });
 
 route('POST', '/api/tasks/:id/move', ({ params, body, user }) => {
+  const board = getBoard();
   const t = mustTask(params.id);
-  if (!TASK_STATUS.includes(body.status)) throw bad('Status tidak valid');
+  if (!isValidStatus(board, body.status)) throw bad('Status / kolom tidak valid');
   const oldStatus = t.status;
   moveTask(t, body.status, body.index);
   if (body.status !== oldStatus) {
-    addLog(`Status "${t.title}" dipindah ke ${body.status.toUpperCase()}`, user, t.id);
+    addLog(`Status "${t.title}" dipindah ke ${columnLabel(board, body.status)}`, user, t.id);
   }
   return saved(user);
 });
@@ -2362,6 +2490,13 @@ function resolveRequestTenant(req, parsedUrl, user) {
 const createMcpHandler = require('./mcp');
 const handleMcpRequest = createMcpHandler({
   TASK_STATUS,
+  COLUMN_COLORS,
+  MAX_COLUMNS,
+  colSlug,
+  normalizeColumns,
+  boardColumns,
+  isValidStatus,
+  columnLabel,
   PRIORITY,
   PHASE_STATUS,
   HttpError,

@@ -2,12 +2,39 @@
 (() => {
   /* ======================= KONSTANTA & STATE ======================= */
   const DAY = 86400000;
-  const STATUSES = [['backlog', 'Backlog'], ['todo', 'To Do'], ['doing', 'In Progress'], ['review', 'Review'], ['done', 'Done']];
-  const TIMELINE_STATUSES = STATUSES.filter(([k]) => k !== 'backlog');
+  const DEFAULT_COLUMNS = [
+    { id: 'backlog', label: 'Backlog', color: 'muted', kind: 'backlog' },
+    { id: 'todo', label: 'To Do', color: 'neutral', kind: 'active' },
+    { id: 'doing', label: 'In Progress', color: 'blue', kind: 'active' },
+    { id: 'review', label: 'Review', color: 'amber', kind: 'active' },
+    { id: 'done', label: 'Done', color: 'green', kind: 'done' },
+  ];
+  const COL_COLOR_OPTS = [
+    ['neutral', 'Netral'],
+    ['blue', 'Biru'],
+    ['violet', 'Ungu'],
+    ['amber', 'Kuning'],
+    ['green', 'Hijau'],
+    ['rose', 'Merah Muda'],
+    ['muted', 'Abu'],
+  ];
+  const COL_PRESETS = [
+    { label: 'Design Ready', color: 'rose', afterId: 'todo' },
+    { label: 'BE Ready', color: 'violet', afterId: 'doing' },
+    { label: 'FE Ready', color: 'blue', afterId: 'doing' },
+    { label: 'QA / Testing', color: 'amber', afterId: 'review' },
+    { label: 'Staging', color: 'green', afterId: 'review' },
+  ];
   const STATUS_SHORT = { backlog: 'Backlog', todo: 'Todo', doing: 'Progress', review: 'Review', done: 'Done' };
-  const STATUS_LABEL = Object.fromEntries(STATUSES);
   const TIMELINE_SCOPE_LIMIT = 5;
   const TIMELINE_CR_LIMIT = 3;
+  const boardCols = () => (Array.isArray(S.columns) && S.columns.length ? S.columns : DEFAULT_COLUMNS);
+  const activeCols = () => boardCols().filter((c) => c.id !== 'backlog');
+  const colById = (id) => boardCols().find((c) => c.id === id) || null;
+  const colLabel = (id) => {
+    const c = colById(id);
+    return c ? c.label : (id || '');
+  };
   const PRIO_OPTIONS = [['low', 'Rendah'], ['medium', 'Sedang'], ['high', 'Tinggi']];
   const PHASE_OPTIONS = [['planned', 'Direncanakan'], ['active', 'Berjalan'], ['done', 'Selesai']];
   const PHASE_LABEL = Object.fromEntries(PHASE_OPTIONS);
@@ -203,8 +230,10 @@
   }
 
   function statusSvg(st) {
+    const col = colById(st);
+    const clr = col && col.color ? ` col-clr-${col.color}` : '';
     const span = document.createElement('span');
-    span.className = 'st-icon';
+    span.className = 'st-icon' + clr;
     if (st === 'backlog') {
       span.innerHTML = `<svg viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.4" stroke-dasharray="1.8 2.2"/></svg>`;
     } else if (st === 'todo') {
@@ -213,8 +242,10 @@
       span.innerHTML = `<svg viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.4"/><path d="M7 1.8A5.2 5.2 0 0 1 7 12.2Z" fill="currentColor"/></svg>`;
     } else if (st === 'review') {
       span.innerHTML = `<svg viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.4"/><circle cx="7" cy="7" r="2.6" fill="currentColor"/></svg>`;
-    } else {
+    } else if (st === 'done') {
       span.innerHTML = `<svg viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.5" fill="currentColor"/><path d="M4.5 7.1L6.3 8.9L9.6 5.3" stroke="var(--panel)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    } else {
+      span.innerHTML = `<svg viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.5"/><circle cx="7" cy="7" r="2.4" fill="currentColor"/></svg>`;
     }
     return span;
   }
@@ -1251,7 +1282,7 @@
       h('label', { class: 'prop-item' },
         h('span', {}, 'Status'),
         h('select', { onchange: (e) => patchField({ status: e.target.value }) },
-          STATUSES.map(([v, l]) => h('option', { value: v, selected: v === t.status }, l)))),
+          boardCols().map((c) => h('option', { value: c.id, selected: c.id === t.status }, c.label)))),
       h('label', { class: 'prop-item' },
         h('span', {}, 'Prioritas'),
         h('select', { onchange: (e) => patchField({ priority: e.target.value }) },
@@ -2501,7 +2532,7 @@
       if (it.kind === 'status' && it.toStatus) {
         return h('div', { class: 'inbox-status-pill st-' + it.toStatus },
           statusSvg(it.toStatus),
-          h('span', {}, STATUS_LABEL[it.toStatus] || it.detail || it.toStatus));
+          h('span', {}, colLabel(it.toStatus) || it.detail || it.toStatus));
       }
       if (it.kind === 'comment' && it.detail) {
         return h('div', { class: 'inbox-quote' }, renderLinkedText(it.detail));
@@ -2527,7 +2558,7 @@
       const canOpen = Boolean(it.taskId);
       const targetLabel = it.target || it.taskTitle || '';
       const isTargetTask = Boolean(it.taskId || it.kind === 'comment' || it.kind === 'blocker' || it.kind === 'status' || it.kind === 'task');
-      const liveStatus = it.taskStatus && STATUS_LABEL[it.taskStatus];
+      const liveStatus = it.taskStatus && colLabel(it.taskStatus);
 
       return h('div', {
         class: 'inbox-item' + (unread ? ' is-unread' : '') + (canOpen ? ' is-clickable' : ''),
@@ -3066,18 +3097,28 @@
     const commentsCount = (t.comments || []).length;
     const bCount = blockersOf(t).length;
     const pics = assigneesOf(t);
+    const cols = activeCols();
+    const curCol = colById(t.status);
+
+    const statusControl = cols.length <= 4
+      ? h('div', { class: 'state-seg', role: 'group', 'aria-label': 'Status task' },
+          cols.map((c) =>
+            h('button', {
+              type: 'button',
+              class: t.status === c.id ? 'on' : '',
+              dataset: { st: c.id },
+              title: `Ubah ke ${c.label}`,
+              onclick: () => setTaskStatus(t, c.id),
+            }, statusSvg(c.id), h('span', { class: 'st-txt' }, STATUS_SHORT[c.id] || c.label))))
+      : h('select', {
+          class: 'scope-status-sel' + (curCol && curCol.color ? ' col-clr-' + curCol.color : ''),
+          'aria-label': 'Status task',
+          onchange: (e) => setTaskStatus(t, e.target.value),
+        }, cols.map((c) => h('option', { value: c.id, selected: c.id === t.status }, c.label)));
 
     return h('li', { class: 'scope-row' + (t.status === 'done' ? ' is-done' : '') + (bCount ? ' has-blocker' : '') },
       h('div', { class: 'scope-row-main' },
-        h('div', { class: 'state-seg', role: 'group', 'aria-label': 'Status task' },
-          TIMELINE_STATUSES.map(([stKey, stLabel]) =>
-            h('button', {
-              type: 'button',
-              class: t.status === stKey ? 'on' : '',
-              dataset: { st: stKey },
-              title: `Ubah ke ${stLabel}`,
-              onclick: () => setTaskStatus(t, stKey),
-            }, statusSvg(stKey), h('span', { class: 'st-txt' }, STATUS_SHORT[stKey])))),
+        statusControl,
         h('span', {
           class: 'scope-title',
           onclick: () => openTaskDrawer(t),
@@ -3143,15 +3184,20 @@
     const st = stats(p);
     const allItems = tasksOf(p.id);
     const backlogItems = allItems.filter((t) => t.status === 'backlog');
-    const statusRank = { doing: 0, review: 1, todo: 2, done: 3 };
+    const statusRank = (st) => {
+      if (st === 'done') return 3;
+      if (st === 'todo') return 2;
+      if (st === 'review') return 1;
+      return 0; // doing & kolom custom aktif (Design Ready, BE Ready, FE Ready, dll)
+    };
     const items = allItems
       .filter((t) => t.status !== 'backlog')
       .sort((a, b) => {
         const aBlk = blockersOf(a).length > 0 ? 0 : 1;
         const bBlk = blockersOf(b).length > 0 ? 0 : 1;
         if (aBlk !== bBlk) return aBlk - bBlk;
-        const ra = statusRank[a.status] ?? 2;
-        const rb = statusRank[b.status] ?? 2;
+        const ra = statusRank(a.status);
+        const rb = statusRank(b.status);
         if (ra !== rb) return ra - rb;
         return (b.createdAt || '').localeCompare(a.createdAt || '') || (a.order - b.order);
       });
@@ -3370,17 +3416,192 @@
     if (cards[i]) body.insertBefore(line, cards[i]); else body.append(line);
   }
 
+  function columnsDialog() {
+    const dlg = $('#dlg');
+    let draft = boardCols().map((c) => ({ ...c }));
+    let dirty = false;
+
+    const errEl = h('div', { class: 'form-err', hidden: true });
+    const listWrap = h('div', { class: 'cols-mgr-list' });
+    const presetsWrap = h('div', { class: 'cols-presets-row' });
+    const saveOrderBtn = h('button', {
+      type: 'button',
+      class: 'btn primary small',
+      disabled: true,
+      onclick: async () => {
+        errEl.hidden = true;
+        saveOrderBtn.disabled = true;
+        try {
+          await mutate('PATCH', '/api/columns', { columns: draft });
+          draft = boardCols().map((c) => ({ ...c }));
+          dirty = false;
+          renderModalBody();
+          toast('Susunan kolom Kanban disimpan');
+        } catch (ex) {
+          errEl.textContent = ex.message;
+          errEl.hidden = false;
+          saveOrderBtn.disabled = false;
+        }
+      },
+    }, 'Simpan Urutan & Nama');
+
+    const newLabelIn = h('input', { placeholder: 'Nama kolom baru (mis: BE Ready / QA / Design Ready)', maxlength: 40 });
+    const newColorIn = h('select', { class: 'col-color-sel', 'aria-label': 'Warna kolom' },
+      COL_COLOR_OPTS.map(([v, l]) => h('option', { value: v, selected: v === 'violet' }, l)));
+    const addBtn = h('button', { type: 'submit', class: 'btn primary small' }, '+ Tambah');
+
+    const quickAdd = async (label, color, afterId = null) => {
+      errEl.hidden = true;
+      try {
+        await mutate('POST', '/api/columns', { label, color, afterId });
+        draft = boardCols().map((c) => ({ ...c }));
+        dirty = false;
+        renderModalBody();
+        toast(`Kolom "${label}" ditambahkan`);
+      } catch (ex) {
+        errEl.textContent = ex.message;
+        errEl.hidden = false;
+      }
+    };
+
+    function renderModalBody() {
+      saveOrderBtn.disabled = !dirty;
+      const existingNames = new Set(draft.map((c) => c.label.toLowerCase()));
+
+      presetsWrap.replaceChildren(
+        ...COL_PRESETS.map((pr) => {
+          const exists = existingNames.has(pr.label.toLowerCase());
+          return h('button', {
+            type: 'button',
+            class: 'inbox-chip' + (exists ? ' is-used' : ''),
+            disabled: exists,
+            title: exists ? 'Sudah ada di board' : `Tambah kolom "${pr.label}"`,
+            onclick: () => quickAdd(pr.label, pr.color, pr.afterId),
+          }, exists ? `✓ ${pr.label}` : `+ ${pr.label}`);
+        }),
+      );
+
+      listWrap.replaceChildren(
+        ...draft.map((c, idx) => {
+          const isCore = c.id === 'backlog' || c.id === 'todo' || c.id === 'done';
+          const count = (S.tasks || []).filter((t) => t.status === c.id).length;
+          const nameIn = h('input', {
+            class: 'col-mgr-name',
+            value: c.label,
+            maxlength: 40,
+            oninput: (e) => {
+              c.label = e.target.value;
+              dirty = true;
+              saveOrderBtn.disabled = false;
+            },
+          });
+          const clrSel = h('select', {
+            class: 'col-color-sel',
+            'aria-label': 'Warna',
+            onchange: (e) => {
+              c.color = e.target.value;
+              dirty = true;
+              saveOrderBtn.disabled = false;
+            },
+          }, COL_COLOR_OPTS.map(([v, l]) => h('option', { value: v, selected: v === c.color }, l)));
+
+          return h('div', { class: 'col-mgr-row' },
+            h('span', { class: 'col-mgr-dot col-clr-' + (c.color || 'neutral') }),
+            nameIn,
+            clrSel,
+            h('span', { class: 'muted small', style: { minWidth: '46px', textAlign: 'right' } }, `${count} card`),
+            h('div', { class: 'col-mgr-btns' },
+              h('button', {
+                type: 'button', class: 'btn xs', title: 'Geser ke kiri / atas',
+                disabled: idx === 0,
+                onclick: () => {
+                  [draft[idx - 1], draft[idx]] = [draft[idx], draft[idx - 1]];
+                  dirty = true;
+                  renderModalBody();
+                },
+              }, '↑'),
+              h('button', {
+                type: 'button', class: 'btn xs', title: 'Geser ke kanan / bawah',
+                disabled: idx === draft.length - 1,
+                onclick: () => {
+                  [draft[idx + 1], draft[idx]] = [draft[idx], draft[idx + 1]];
+                  dirty = true;
+                  renderModalBody();
+                },
+              }, '↓'),
+              isCore
+                ? h('span', { class: 'col-core-tag', title: 'Kolom utama sistem' }, 'Utama')
+                : h('button', {
+                    type: 'button', class: 'btn xs danger', title: 'Hapus kolom',
+                    onclick: async () => {
+                      const msg = count
+                        ? `Hapus kolom "${c.label}"? ${count} card di dalamnya akan dipindahkan ke To Do.`
+                        : `Hapus kolom "${c.label}"?`;
+                      if (!confirm(msg)) return;
+                      errEl.hidden = true;
+                      try {
+                        await mutate('DELETE', `/api/columns/${c.id}`, { moveTo: 'todo' });
+                        draft = boardCols().map((x) => ({ ...x }));
+                        dirty = false;
+                        renderModalBody();
+                        toast(`Kolom "${c.label}" dihapus`);
+                      } catch (ex) {
+                        errEl.textContent = ex.message;
+                        errEl.hidden = false;
+                      }
+                    },
+                  }, '×')));
+        }),
+      );
+    }
+
+    const addForm = h('form', {
+      class: 'col-add-form',
+      onsubmit: async (e) => {
+        e.preventDefault();
+        const lbl = newLabelIn.value.trim();
+        if (!lbl) return;
+        addBtn.disabled = true;
+        await quickAdd(lbl, newColorIn.value);
+        newLabelIn.value = '';
+        addBtn.disabled = false;
+      },
+    }, newLabelIn, newColorIn, addBtn);
+
+    dlg.replaceChildren(
+      h('div', { class: 'dlg-in wide' },
+        h('h2', {}, 'Kelola Kolom Kanban'),
+        h('p', { class: 'intro' }, 'Tambahkan kolom khusus untuk project ini (mis. Design Ready, BE Ready, FE Ready) dan atur urutannya. Kolom berlaku per project & otomatis dikenali oleh MCP Agent.'),
+        h('div', { class: 'field', style: { marginBottom: '10px' } },
+          h('span', {}, 'Tambah Cepat (Preset Tim Dev)'),
+          presetsWrap),
+        h('div', { class: 'field', style: { marginBottom: '12px' } },
+          h('span', {}, 'Atau Buat Kolom Custom'),
+          addForm),
+        errEl,
+        h('div', { class: 'field' },
+          h('span', {}, `Kolom Aktif (${boardCols().length}/12)`),
+          listWrap),
+        h('div', { class: 'actions-row' },
+          h('button', { type: 'button', class: 'btn', onclick: () => dlg.close() }, 'Tutup'),
+          saveOrderBtn)));
+
+    renderModalBody();
+    dlg.showModal();
+  }
+
   function taskCard(t) {
+    const cols = boardCols();
     const over = t.due && t.status !== 'done' && t.due <= todayStr();
-    const idx = STATUSES.findIndex((s) => s[0] === t.status);
+    const idx = cols.findIndex((c) => c.id === t.status);
     const linksCount = (t.links || []).length;
     const commentsCount = (t.comments || []).length;
     const bCount = blockersOf(t).length;
     const pics = assigneesOf(t);
     const isSelected = ui.drawerTaskId === t.id;
     const mv = (to, label) => h('button', {
-      title: 'Pindah ke ' + STATUSES[to][1], 'aria-label': label,
-      onclick: (e) => { e.stopPropagation(); moveTask(t.id, STATUSES[to][0]); },
+      title: 'Pindah ke ' + cols[to].label, 'aria-label': label,
+      onclick: (e) => { e.stopPropagation(); moveTask(t.id, cols[to].id); },
     }, label);
 
     return h('div', {
@@ -3408,10 +3629,12 @@
       t.due && badge(fmtShort(t.due), over ? 'over' : ''),
       pics.length > 0 && h('div', { class: 'card-avatars', title: `PIC: ${pics.join(', ')}` },
         pics.map((p) => h('span', { class: 'avatar', title: `PIC: ${p}` }, initials(p))))),
-    h('div', { class: 'mv' }, idx > 0 && mv(idx - 1, '←'), idx < STATUSES.length - 1 && mv(idx + 1, '→')));
+    h('div', { class: 'mv' }, idx > 0 && mv(idx - 1, '←'), idx >= 0 && idx < cols.length - 1 && mv(idx + 1, '→')));
   }
 
-  function column(ph, [sid, label]) {
+  function column(ph, col) {
+    const sid = col.id;
+    const label = col.label;
     const ts = tasksOf(ph.id).filter((t) => t.status === sid).sort((a, b) => a.order - b.order);
     const body = h('div', { class: 'col-body', dataset: { status: sid } }, ts.map(taskCard));
     body.addEventListener('dragover', (e) => {
@@ -3430,14 +3653,14 @@
       if (id) moveTask(id, sid, i);
     });
     const isBacklog = sid === 'backlog';
-    return h('section', { class: 'col' + (isBacklog ? ' col-backlog' : '') },
+    return h('section', { class: 'col' + (isBacklog ? ' col-backlog' : '') + ' col-clr-' + (col.color || 'neutral') },
       h('div', { class: 'col-head' },
         statusSvg(sid),
-        h('span', {}, label),
+        h('span', { class: 'col-head-lbl' }, label),
         isBacklog && h('span', { class: 'col-tag', title: 'Tempat menampung ide & rencana fitur' }, 'Ide'),
         h('span', { class: 'count' }, ts.length),
         h('button', {
-          title: isBacklog ? 'Tambah ide ke Backlog' : (ph.locked ? 'Ajukan perubahan' : 'Tambah task'),
+          title: isBacklog ? 'Tambah ide ke Backlog' : (ph.locked ? 'Ajukan perubahan' : `Tambah task ke ${label}`),
           onclick: () => taskDialog(ph, sid),
         }, '+')),
       body);
@@ -3465,6 +3688,7 @@
         h('button', { class: 'btn primary small', onclick: () => phaseDialog() }, '+ Buat Phase'));
     }
     const ph = ps.find((p) => p.id === ui.phaseId) || currentPhase();
+    const cols = boardCols();
     return h('div', { class: 'wrap' },
       projectInfoBar(),
       h('div', {},
@@ -3481,10 +3705,11 @@
           oninput: (e) => { ui.q = e.target.value; applyFilter(); },
         }),
         S.trashCount > 0 && h('button', { class: 'btn small ghost', onclick: () => trashDialog(), title: 'Pulihkan task/phase yang terhapus' }, `Sampah (${S.trashCount})`),
+        h('button', { class: 'btn small', onclick: () => columnsDialog(), title: 'Tambah / atur kolom Kanban (BE Ready, FE Ready, Design Ready, dll)' }, '+ Kolom'),
         ph.locked
           ? h('button', { class: 'btn small', onclick: () => crDialog(ph.id) }, '+ Change Request')
           : h('button', { class: 'btn primary small', onclick: () => taskDialog(ph) }, '+ Task')),
-      h('div', { class: 'board' }, STATUSES.map((s) => column(ph, s)))));
+      h('div', { class: 'board', style: { '--cols': String(cols.length) } }, cols.map((c) => column(ph, c)))));
   }
 
   /* ======================= RENDER & INIT ======================= */
