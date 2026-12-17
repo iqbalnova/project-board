@@ -75,6 +75,7 @@
     expandedPhases: new Set(),
     inboxOpen: false,
     inboxScope: 'project',
+    accountOpen: false,
     returnToInbox: false,
     readNotifKeys: new Set(),
   };
@@ -605,193 +606,358 @@
       form);
   }
 
-  function userDialog() {
-    const dlg = $('#dlg');
+  function closeAccountSheet() {
+    ui.accountOpen = false;
+    const sheet = $('#account-sheet');
+    const bd = $('#account-backdrop');
+    if (sheet) {
+      sheet.hidden = true;
+      sheet.replaceChildren();
+    }
+    if (bd) bd.hidden = true;
+  }
+
+  function openAccountSheet(initialTab = 'mcp') {
+    const sheet = $('#account-sheet');
+    const bd = $('#account-backdrop');
+    if (!sheet || !bd) return;
+    closeInbox();
+    ui.accountOpen = true;
+
     const me = (S.me && S.me.user) || 'admin';
     const isSuper = Boolean((S.me && S.me.isSuperAdmin) || me === 'admin');
     const isEnvSuper = Boolean(S.me && S.me.isEnvSuperAdmin);
-    const assignedTenants = Array.isArray(S.tenants) ? S.tenants.map((t) => t.name).join(', ') : '-';
+    const tenantList = Array.isArray(S.tenants) ? S.tenants : [];
     const mcpEndpoint = `${window.location.origin}/mcp`;
 
-    /* --- MCP API Key Section --- */
-    const mcpErr = h('div', { class: 'form-err', hidden: true });
-    const mcpListWrap = h('div', { class: 'mcp-key-list' }, h('div', { class: 'muted small' }, 'Memuat MCP key…'));
-    const newKeyBox = h('div', { class: 'mcp-new-key-box', hidden: true });
-    const labelIn = h('input', {
-      placeholder: 'Label agent (mis: Antigravity Laptop / Cursor / Claude)',
-      maxlength: 60,
-    });
-    const createKeyBtn = h('button', { type: 'submit', class: 'btn primary small' }, '+ Buat Key');
+    let activeTab = initialTab;
+    let activeToken = '';
+    let activePromptKey = 'explore';
+    let keysCache = null;
+    let keysErr = '';
+    let newlyCreated = null;
 
     const buildClientConfig = (token) => JSON.stringify({
       mcpServers: {
         'project-board': {
           url: mcpEndpoint,
           headers: {
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${token || '<MCP_API_KEY_ANDA>'}`,
           },
         },
       },
     }, null, 2);
 
-    const renderNewKey = (rawKey, label) => {
-      const cfg = buildClientConfig(rawKey);
-      newKeyBox.hidden = false;
-      newKeyBox.replaceChildren(
+    const PROMPT_PRESETS = [
+      {
+        key: 'explore',
+        label: 'Eksplor & Kenalan',
+        desc: 'Minta agent menelusuri isi board & menjelaskan apa saja yang bisa ia bantu.',
+        text: `Kamu terhubung ke MCP server "project-board" atas nama akun "${me}".\n1. Panggil list_projects untuk melihat daftar project yang bisa saya akses.\n2. Panggil get_project_summary pada project aktif untuk melihat phase, progres, blocker aktif, dan Change Request.\n3. Rangkum kondisi board saat ini secara singkat, lalu jelaskan daftar aksi yang bisa kamu bantu (kelola Kanban & Backlog ide, update status/PIC, komentar, lapor/selesaikan blocker, atur timeline, ajukan CR, dan pulihkan item dari Sampah).`,
+      },
+      {
+        key: 'mytasks',
+        label: 'Cek Tugas Saya',
+        desc: 'Tampilkan daftar tugas yang menjadi PIC Anda, blocker, dan prioritas hari ini.',
+        text: `Gunakan MCP "project-board" untuk mengecek semua project saya (list_projects), lalu panggil list_tasks dengan filter assignee "${me}". Tampilkan daftar tugas saya yang belum selesai, soroti yang punya blocker atau deadline terdekat, dan bantu saya menentukan urutan prioritas hari ini.`,
+      },
+      {
+        key: 'sync',
+        label: 'Sync dengan Kode',
+        desc: 'Bandingkan progres di repository lokal dengan card aktif di board.',
+        text: `Cek perubahan/progres terbaru di repository ini lalu bandingkan dengan daftar task aktif di MCP "project-board" (panggil list_projects lalu list_tasks). Sarankan card mana yang perlu dipindah statusnya (To Do / In Progress / Review / Done) atau diberi komentar progres, lalu minta konfirmasi saya dulu sebelum mengubah board.`,
+      },
+    ];
+
+    const bodyEl = h('div', { class: 'acct-body' });
+
+    function renderMcpTab() {
+      const mcpErr = h('div', { class: 'form-err', hidden: !keysErr }, keysErr);
+      const labelIn = h('input', {
+        class: 'acct-input',
+        placeholder: 'Label agent (mis: Antigravity Laptop / Cursor)',
+        maxlength: 60,
+      });
+      const createBtn = h('button', { type: 'submit', class: 'btn primary small' }, '+ Buat Key');
+
+      const configStr = buildClientConfig(activeToken);
+      const currentPreset = PROMPT_PRESETS.find((p) => p.key === activePromptKey) || PROMPT_PRESETS[0];
+
+      const keysNode = keysCache === null
+        ? h('div', { class: 'muted small', style: { padding: '6px 2px' } }, 'Memuat daftar key…')
+        : (!keysCache.length
+            ? h('div', { class: 'acct-empty-keys' }, 'Belum ada MCP key aktif. Buat 1 key di atas untuk mulai menghubungkan AI agent.')
+            : h('div', { class: 'mcp-key-list' },
+                keysCache.map((k) => {
+                  const usedInfo = k.lastUsedAt
+                    ? `Dipakai ${fmtRelative(k.lastUsedAt)}${k.lastAgent ? ` · ${k.lastAgent}` : ''}`
+                    : 'Belum dipakai';
+                  return h('div', { class: 'mcp-key-row' },
+                    h('div', { class: 'mcp-key-main' },
+                      h('div', { class: 'mcp-key-title' },
+                        h('strong', {}, k.label),
+                        h('code', { class: 'mcp-prefix' }, `${k.prefix}…`)),
+                      h('div', { class: 'mcp-key-sub' }, `Dibuat ${fmtShort(k.createdAt.slice(0, 10))} · ${usedInfo}`)),
+                    h('button', {
+                      type: 'button',
+                      class: 'btn xs danger',
+                      onclick: safe(async () => {
+                        if (!confirm(`Cabut MCP key "${k.label}"? Agent yang memakai key ini tidak bisa lagi mengakses board.`)) return;
+                        const res = await api('DELETE', `/api/auth/mcp-keys/${k.id}`);
+                        keysCache = res.keys;
+                        if (newlyCreated && newlyCreated.id === k.id) {
+                          newlyCreated = null;
+                          activeToken = '';
+                        }
+                        renderActiveTab();
+                        toast(`MCP key "${k.label}" dicabut`);
+                      }),
+                    }, 'Cabut'));
+                })));
+
+      const newKeyNode = newlyCreated && h('div', { class: 'mcp-new-key-box' },
         h('div', { class: 'mcp-new-key-head' },
-          h('strong', {}, `Key baru dibuat (${label})`),
-          h('span', { class: 'small' }, 'Simpan sekarang — hanya ditampilkan 1 kali.')),
-        h('code', { class: 'mcp-token-code' }, rawKey),
+          h('strong', {}, `Key siap dipakai (${newlyCreated.label})`),
+          h('span', { class: 'small' }, 'Hanya tampil 1x · otomatis terisi ke Config di bawah')),
+        h('code', { class: 'mcp-token-code' }, newlyCreated.key),
         h('div', { class: 'mcp-new-key-actions' },
           h('button', {
             type: 'button',
             class: 'btn xs primary',
-            onclick: () => copyText(rawKey, 'MCP API Key disalin'),
+            onclick: () => copyText(newlyCreated.key, 'MCP API Key disalin'),
           }, 'Salin Key'),
           h('button', {
             type: 'button',
             class: 'btn xs',
-            onclick: () => copyText(cfg, 'Config JSON MCP disalin'),
+            onclick: () => copyText(buildClientConfig(newlyCreated.key), 'Config JSON MCP disalin'),
           }, 'Salin Config JSON')));
-    };
 
-    const renderKeysList = (keys) => {
-      if (!Array.isArray(keys) || !keys.length) {
-        mcpListWrap.replaceChildren(h('div', { class: 'muted small' }, 'Belum ada MCP API Key. Buat key agar AI agent Anda bisa mengakses board ini.'));
-        return;
-      }
-      mcpListWrap.replaceChildren(
-        ...keys.map((k) => {
-          const usedInfo = k.lastUsedAt
-            ? `Terakhir dipakai ${fmtTime(k.lastUsedAt)}${k.lastAgent ? ` (${k.lastAgent})` : ''}`
-            : 'Belum pernah dipakai';
-          return h('div', { class: 'mcp-key-row' },
-            h('div', { class: 'mcp-key-main' },
-              h('div', { class: 'mcp-key-title' },
-                h('strong', {}, k.label),
-                h('code', { class: 'mcp-prefix' }, `${k.prefix}…`)),
-              h('div', { class: 'mcp-key-sub' }, `Dibuat ${fmtShort(k.createdAt.slice(0, 10))} · ${usedInfo}`)),
+      const step1 = h('section', { class: 'acct-step' },
+        h('div', { class: 'acct-step-head' },
+          h('span', { class: 'acct-step-num' }, '1'),
+          h('div', {},
+            h('h3', {}, 'API Key Pribadi'),
+            h('p', { class: 'muted small' }, 'Tiap agent pakai key sendiri. Semua aksi agent otomatis ditandai badge MCP atas nama Anda.'))),
+        h('form', {
+          class: 'mcp-create-form',
+          onsubmit: async (e) => {
+            e.preventDefault();
+            keysErr = '';
+            createBtn.disabled = true;
+            try {
+              const lbl = labelIn.value.trim() || 'AI Agent';
+              const res = await api('POST', '/api/auth/mcp-keys', { label: lbl });
+              keysCache = res.keys;
+              newlyCreated = { id: res.item.id, label: res.item.label, key: res.key };
+              activeToken = res.key;
+              renderActiveTab();
+              toast('MCP API Key dibuat & diisi ke panduan');
+            } catch (ex) {
+              keysErr = ex.message;
+              renderActiveTab();
+            } finally {
+              createBtn.disabled = false;
+            }
+          },
+        }, labelIn, createBtn),
+        mcpErr,
+        newKeyNode,
+        keysNode);
+
+      const step2 = h('section', { class: 'acct-step' },
+        h('div', { class: 'acct-step-head' },
+          h('span', { class: 'acct-step-num' }, '2'),
+          h('div', {},
+            h('h3', {}, 'Pasang di AI Agent'),
+            h('p', { class: 'muted small' }, 'Tempel ke konfigurasi MCP di Antigravity, Cursor, Claude Code, atau Codex.'))),
+        h('div', { class: 'mcp-endpoint-row' },
+          h('span', { class: 'small muted' }, 'URL'),
+          h('code', {}, mcpEndpoint),
+          h('button', {
+            type: 'button',
+            class: 'btn xs',
+            onclick: () => copyText(mcpEndpoint, 'Endpoint MCP disalin'),
+          }, 'Salin')),
+        h('div', { class: 'acct-code-card' },
+          h('div', { class: 'acct-code-head' },
+            h('span', {}, activeToken ? 'mcp.json (token sudah terisi)' : 'mcp.json (ganti placeholder dengan key Anda)'),
             h('button', {
               type: 'button',
-              class: 'btn xs danger',
-              onclick: safe(async () => {
-                if (!confirm(`Cabut MCP key "${k.label}"? Agent yang memakai key ini tidak akan bisa mengakses board lagi.`)) return;
-                const res = await api('DELETE', `/api/auth/mcp-keys/${k.id}`);
-                renderKeysList(res.keys);
-                toast(`MCP key "${k.label}" dicabut`);
-              }),
-            }, 'Cabut'));
-        }),
-      );
-    };
+              class: 'btn xs',
+              onclick: () => copyText(configStr, 'Config JSON MCP disalin'),
+            }, 'Salin JSON')),
+          h('pre', { class: 'acct-pre' }, h('code', {}, configStr))));
 
-    const mcpSection = h('div', { class: 'mcp-box' },
-      h('div', { class: 'mcp-box-head' },
-        h('h3', {}, 'Akses MCP (AI Agent)'),
-        badge('Streamable HTTP', 'mcp')),
-      h('p', { class: 'small muted' }, 'Hubungkan Antigravity, Cursor, Claude Code, atau agent lain menggunakan key milik akun Anda. Setiap aksi lewat MCP otomatis ditandai di Riwayat & Komentar.'),
-      h('div', { class: 'mcp-endpoint-row' },
-        h('span', { class: 'small muted' }, 'Endpoint:'),
-        h('code', {}, mcpEndpoint),
-        h('button', {
-          type: 'button',
-          class: 'btn xs',
-          onclick: () => copyText(mcpEndpoint, 'Endpoint MCP disalin'),
-        }, 'Salin URL')),
-      h('form', {
-        class: 'mcp-create-form',
-        onsubmit: async (e) => {
-          e.preventDefault();
-          mcpErr.hidden = true;
-          createKeyBtn.disabled = true;
-          try {
-            const lbl = labelIn.value.trim() || 'AI Agent';
-            const res = await api('POST', '/api/auth/mcp-keys', { label: lbl });
-            labelIn.value = '';
-            renderNewKey(res.key, res.item.label);
-            renderKeysList(res.keys);
-            toast('MCP API Key dibuat');
-          } catch (ex) {
-            mcpErr.textContent = ex.message;
-            mcpErr.hidden = false;
-          } finally {
-            createKeyBtn.disabled = false;
-          }
-        },
-      }, labelIn, createKeyBtn),
-      mcpErr,
-      newKeyBox,
-      mcpListWrap);
+      const step3 = h('section', { class: 'acct-step' },
+        h('div', { class: 'acct-step-head' },
+          h('span', { class: 'acct-step-num' }, '3'),
+          h('div', {},
+            h('h3', {}, 'Prompt Awal untuk Agent'),
+            h('p', { class: 'muted small' }, 'Kirim prompt ini di chat agent agar agent langsung menelusuri kegunaan & isi board Anda.'))),
+        h('div', { class: 'acct-preset-row' },
+          PROMPT_PRESETS.map((p) => h('button', {
+            type: 'button',
+            class: 'inbox-chip' + (p.key === activePromptKey ? ' on' : ''),
+            onclick: () => {
+              activePromptKey = p.key;
+              renderActiveTab();
+            },
+          }, p.label))),
+        h('div', { class: 'acct-prompt-card' },
+          h('div', { class: 'acct-code-head' },
+            h('span', {}, currentPreset.desc),
+            h('button', {
+              type: 'button',
+              class: 'btn xs primary',
+              onclick: () => copyText(currentPreset.text, 'Prompt agent disalin'),
+            }, 'Salin Prompt')),
+          h('div', { class: 'acct-prompt-body' }, currentPreset.text)),
+        h('details', { class: 'acct-caps' },
+          h('summary', {}, 'Lihat 22 kemampuan MCP yang bisa dipakai agent'),
+          h('div', { class: 'acct-caps-grid' },
+            h('div', { class: 'acct-cap-item' },
+              h('strong', {}, 'Pantau & Cari'),
+              h('span', {}, 'Daftar project, ringkasan progres, cari task ringkas, detail card, dan feed notifikasi.')),
+            h('div', { class: 'acct-cap-item' },
+              h('strong', {}, 'Kanban & Backlog Ide'),
+              h('span', {}, 'Buat task/ide Backlog, update judul/deskripsi/PIC/deadline, pindah kolom, hingga hapus.')),
+            h('div', { class: 'acct-cap-item' },
+              h('strong', {}, 'Komentar & Blocker'),
+              h('span', {}, 'Tulis update progres di komentar, catat blocker kendala, atau tandai blocker selesai.')),
+            h('div', { class: 'acct-cap-item' },
+              h('strong', {}, 'Timeline, CR & Sampah'),
+              h('span', {}, 'Kelola phase timeline, kunci scope, ajukan/putuskan Change Request, dan pulihkan item terhapus.')))));
 
-    api('GET', '/api/auth/mcp-keys')
-      .then((res) => renderKeysList(res.keys))
-      .catch((ex) => {
-        mcpListWrap.replaceChildren(h('div', { class: 'form-err' }, ex.message));
-      });
+      bodyEl.replaceChildren(step1, step2, step3);
+    }
 
-    let pwdSection = null;
-    if (!isEnvSuper) {
+    function renderSecurityTab() {
+      if (isEnvSuper) {
+        bodyEl.replaceChildren(
+          h('section', { class: 'acct-step' },
+            h('h3', {}, 'Password Super Admin'),
+            h('p', { class: 'muted small' }, 'Akun Super Admin utama dikelola melalui environment variable server (`SUPER_ADMIN_PASSWORD`) sehingga tidak dapat diubah dari antarmuka web.')));
+        return;
+      }
       const oldIn = h('input', { type: 'password', required: true, placeholder: 'Password saat ini', autocomplete: 'current-password' });
       const newIn = h('input', { type: 'password', required: true, placeholder: 'Minimal 3 karakter', minlength: 3, autocomplete: 'new-password' });
       const confirmIn = h('input', { type: 'password', required: true, placeholder: 'Ulangi password baru', minlength: 3, autocomplete: 'new-password' });
       const err = h('div', { class: 'form-err', hidden: true });
       const saveBtn = h('button', { type: 'submit', class: 'btn primary small' }, 'Simpan Password');
 
-      pwdSection = h('form', {
-        class: 'pwd-box',
-        onsubmit: async (e) => {
-          e.preventDefault();
-          err.hidden = true;
-          if (newIn.value.trim() !== confirmIn.value.trim()) {
-            err.textContent = 'Konfirmasi password baru tidak sama';
-            err.hidden = false;
-            return;
-          }
-          saveBtn.disabled = true;
-          try {
-            await api('POST', '/api/auth/password', {
-              currentPassword: oldIn.value,
-              newPassword: newIn.value.trim(),
-            });
-            dlg.close();
-            toast('Password berhasil diperbarui');
-          } catch (ex) {
-            err.textContent = ex.message;
-            err.hidden = false;
-          } finally {
-            saveBtn.disabled = false;
-          }
-        },
-      },
-      h('h3', {}, 'Ganti Password'),
-      h('label', { class: 'field' }, h('span', {}, 'Password Lama'), oldIn),
-      h('label', { class: 'field' }, h('span', {}, 'Password Baru'), newIn),
-      h('label', { class: 'field' }, h('span', {}, 'Konfirmasi Password Baru'), confirmIn),
-      err,
-      h('div', { style: { display: 'flex', justifyContent: 'flex-end' } }, saveBtn));
+      bodyEl.replaceChildren(
+        h('section', { class: 'acct-step' },
+          h('h3', {}, 'Ganti Password'),
+          h('p', { class: 'muted small' }, 'Password disimpan terenkripsi (scrypt). Mengganti password tidak memutus MCP API Key yang sudah aktif.'),
+          h('form', {
+            class: 'form',
+            onsubmit: async (e) => {
+              e.preventDefault();
+              err.hidden = true;
+              if (newIn.value.trim() !== confirmIn.value.trim()) {
+                err.textContent = 'Konfirmasi password baru tidak sama';
+                err.hidden = false;
+                return;
+              }
+              saveBtn.disabled = true;
+              try {
+                await api('POST', '/api/auth/password', {
+                  currentPassword: oldIn.value,
+                  newPassword: newIn.value.trim(),
+                });
+                oldIn.value = '';
+                newIn.value = '';
+                confirmIn.value = '';
+                toast('Password berhasil diperbarui');
+              } catch (ex) {
+                err.textContent = ex.message;
+                err.hidden = false;
+              } finally {
+                saveBtn.disabled = false;
+              }
+            },
+          },
+          h('label', { class: 'field' }, h('span', {}, 'Password Lama'), oldIn),
+          h('label', { class: 'field' }, h('span', {}, 'Password Baru'), newIn),
+          h('label', { class: 'field' }, h('span', {}, 'Konfirmasi Password Baru'), confirmIn),
+          err,
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end' } }, saveBtn))));
     }
 
-    dlg.replaceChildren(
-      h('div', { class: 'dlg-in wide' },
-        h('h2', {}, me),
-        h('p', { class: 'intro' }, `Role: ${isSuper ? 'Admin' : 'User'} · Project: ${assignedTenants}`),
-        mcpSection,
-        pwdSection,
-        h('div', { class: 'actions-row' },
-          h('button', { type: 'button', class: 'btn', onclick: () => dlg.close() }, 'Tutup'),
-          h('button', {
-            type: 'button', class: 'btn danger',
-            onclick: safe(async () => {
-              await api('POST', '/api/logout', {});
-              dlg.close();
-              ui.needLogin = true;
-              ui.drawerTaskId = null;
-              ui.adminOverview = null;
-              render();
-              toast('Logout berhasil');
-            }),
-          }, 'Logout'))));
-    dlg.showModal();
+    function renderActiveTab() {
+      tabBtns.forEach((b) => b.classList.toggle('on', b.dataset.tab === activeTab));
+      if (activeTab === 'security') renderSecurityTab();
+      else renderMcpTab();
+    }
+
+    const tabBtns = [
+      ['mcp', 'MCP & AI Agent'],
+      ['security', 'Keamanan'],
+    ].map(([k, lbl]) => h('button', {
+      type: 'button',
+      class: 'inbox-tab' + (activeTab === k ? ' on' : ''),
+      dataset: { tab: k },
+      onclick: () => {
+        if (activeTab === k) return;
+        activeTab = k;
+        renderActiveTab();
+      },
+    }, lbl));
+
+    const headerEl = h('div', { class: 'acct-head' },
+      h('div', { class: 'acct-head-top' },
+        h('div', { class: 'acct-identity' },
+          h('span', { class: 'acct-avatar ' + avatarTone(me) }, initials(me)),
+          h('div', { class: 'acct-id-text' },
+            h('div', { class: 'acct-name-row' },
+              h('h2', {}, me),
+              badge(isSuper ? 'Admin' : 'User', isSuper ? 'st-active' : '')),
+            h('div', { class: 'acct-proj-pills' },
+              tenantList.length
+                ? tenantList.map((t) => h('span', { class: 'acct-proj-pill' }, t.name))
+                : h('span', { class: 'muted small' }, 'Belum ada akses project')))),
+        h('button', { type: 'button', class: 'btn xs', onclick: closeAccountSheet }, 'Tutup')));
+
+    const footerEl = h('div', { class: 'acct-foot' },
+      h('span', { class: 'muted small' }, `Aktif sebagai ${me}`),
+      h('button', {
+        type: 'button',
+        class: 'btn small danger',
+        onclick: safe(async () => {
+          await api('POST', '/api/logout', {});
+          closeAccountSheet();
+          ui.needLogin = true;
+          ui.drawerTaskId = null;
+          ui.adminOverview = null;
+          render();
+          toast('Logout berhasil');
+        }),
+      }, 'Logout'));
+
+    sheet.replaceChildren(
+      headerEl,
+      h('div', { class: 'inbox-tabs' }, tabBtns),
+      bodyEl,
+      footerEl);
+
+    sheet.hidden = false;
+    bd.hidden = false;
+    renderActiveTab();
+
+    api('GET', '/api/auth/mcp-keys')
+      .then((res) => {
+        keysCache = res.keys || [];
+        if (ui.accountOpen && activeTab === 'mcp') renderActiveTab();
+      })
+      .catch((ex) => {
+        keysErr = ex.message;
+        keysCache = [];
+        if (ui.accountOpen && activeTab === 'mcp') renderActiveTab();
+      });
+  }
+
+  function userDialog() {
+    openAccountSheet('mcp');
   }
 
   /* ======================= NAVIGASI & AKSI ======================= */
@@ -3332,6 +3498,7 @@
     updateLogBadge();
     if (ui.needLogin) {
       closeInbox();
+      closeAccountSheet();
       $('#app').replaceChildren(loginView());
       renderDrawer();
       return;
@@ -3391,7 +3558,8 @@
     }
     $('#btn-user').addEventListener('click', () => {
       if (ui.needLogin) return;
-      userDialog();
+      if (ui.accountOpen) closeAccountSheet();
+      else openAccountSheet('mcp');
     });
     $('#tabs').addEventListener('click', (e) => {
       const b = e.target.closest('button[data-view]');
@@ -3425,9 +3593,12 @@
     if (backdrop) backdrop.addEventListener('click', () => { ui.returnToInbox = false; closeTaskDrawer(); });
     const inboxBackdrop = $('#inbox-backdrop');
     if (inboxBackdrop) inboxBackdrop.addEventListener('click', () => closeInbox());
+    const acctBackdrop = $('#account-backdrop');
+    if (acctBackdrop) acctBackdrop.addEventListener('click', () => closeAccountSheet());
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !dlg.open) {
-        if (ui.inboxOpen) closeInbox();
+        if (ui.accountOpen) closeAccountSheet();
+        else if (ui.inboxOpen) closeInbox();
         else if (ui.drawerTaskId) { ui.returnToInbox = false; closeTaskDrawer(); }
       }
     });
