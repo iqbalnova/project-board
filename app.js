@@ -96,6 +96,7 @@
     scaleMode: store.get('scaleMode') || '1d',
     pxPerDay: Number(store.get('pxPerDay')) || 42,
     scrollLeft: 0,
+    boardScrollLeft: 0,
     notifEnabled: store.get('notifEnabled') !== '0',
     unreadLogs: 0,
     lastSeenLogTs: '',
@@ -3734,9 +3735,46 @@
     }
     const ph = ps.find((p) => p.id === ui.phaseId) || currentPhase();
     const cols = boardCols();
+    const boardEl = h('div', { class: 'board' },
+      cols.map((c) => column(ph, c)),
+      cols.length < 12 && h('button', {
+        type: 'button',
+        class: 'col-add-ghost',
+        title: 'Tambah kolom Kanban baru',
+        onclick: () => columnsDialog(),
+      }, '+ Tambah Kolom'));
+
+    // Simpan posisi scroll horizontal & dukung drag-to-pan pada area kosong board
+    boardEl.addEventListener('scroll', () => { ui.boardScrollLeft = boardEl.scrollLeft; }, { passive: true });
+    boardEl.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.target.closest('.tcard, button, input, select, a, .col-head')) return;
+      const startX = e.clientX;
+      const startScroll = boardEl.scrollLeft;
+      boardEl.classList.add('panning');
+      const onMove = (ev) => {
+        boardEl.scrollLeft = startScroll - (ev.clientX - startX);
+        ui.boardScrollLeft = boardEl.scrollLeft;
+      };
+      const onUp = () => {
+        boardEl.classList.remove('panning');
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+    // Auto-scroll horizontal saat menyeret card mendekati tepi kiri/kanan board
+    boardEl.addEventListener('dragover', (e) => {
+      if (!dragId) return;
+      const rect = boardEl.getBoundingClientRect();
+      const edge = 72;
+      if (e.clientX < rect.left + edge) boardEl.scrollLeft -= 18;
+      else if (e.clientX > rect.right - edge) boardEl.scrollLeft += 18;
+    });
+
     return h('div', { class: 'wrap' },
       projectInfoBar(),
-      h('div', {},
+      h('div', { class: 'kanban-section' },
         h('div', { class: 'toolbar' },
         h('select', {
           'aria-label': 'Pilih phase',
@@ -3754,22 +3792,26 @@
         ph.locked
           ? h('button', { class: 'btn small', onclick: () => crDialog(ph.id) }, '+ Change Request')
           : h('button', { class: 'btn primary small', onclick: () => taskDialog(ph) }, '+ Task')),
-      h('div', { class: 'board', style: { '--cols': String(cols.length) } }, cols.map((c) => column(ph, c)))));
+        boardEl));
   }
 
   /* ======================= RENDER & INIT ======================= */
   function render() {
     const y = window.scrollY;
+    const prevBoard = document.querySelector('.board');
+    if (prevBoard) ui.boardScrollLeft = prevBoard.scrollLeft;
     const drawerBody = document.querySelector('.drawer-body');
     const dy = drawerBody ? drawerBody.scrollTop : 0;
 
     updateUserButton();
     updateNotifButton();
     updateLogBadge();
+    const appMain = $('#app');
+    if (appMain) appMain.classList.toggle('is-kanban', !ui.needLogin && ui.view === 'kanban');
     if (ui.needLogin) {
       closeInbox();
       closeAccountSheet();
-      $('#app').replaceChildren(loginView());
+      appMain.replaceChildren(loginView());
       renderDrawer();
       return;
     }
@@ -3779,7 +3821,7 @@
       ui.view = 'timeline';
     }
     if (!isSuper && (!Array.isArray(S.tenants) || !S.tenants.length)) {
-      $('#app').replaceChildren(
+      appMain.replaceChildren(
         h('div', { class: 'panel empty', style: { padding: '40px 20px' } },
           h('p', {}, 'Akun Anda belum memiliki akses ke project mana pun.'),
           h('p', { class: 'small muted', style: { marginTop: '6px' } }, 'Hubungi Admin untuk mendapatkan akses project, atau klik nama akun Anda di kanan atas untuk ganti password / logout.')),
@@ -3787,7 +3829,7 @@
       renderDrawer();
       return;
     }
-    $('#app').replaceChildren(
+    appMain.replaceChildren(
       ui.view === 'admin'
         ? adminDashboardView()
         : (ui.view === 'kanban' ? kanbanView() : timelineView()),
@@ -3797,7 +3839,11 @@
     const pb = $('#pending-badge');
     pb.textContent = pend;
     pb.hidden = !pend;
-    if (ui.view === 'kanban') applyFilter();
+    if (ui.view === 'kanban') {
+      applyFilter();
+      const newBoard = document.querySelector('.board');
+      if (newBoard && ui.boardScrollLeft) newBoard.scrollLeft = ui.boardScrollLeft;
+    }
     renderDrawer();
     const newDrawerBody = document.querySelector('.drawer-body');
     if (newDrawerBody && dy) newDrawerBody.scrollTop = dy;

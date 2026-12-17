@@ -127,7 +127,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 /* ======================= LAYOUT ======================= */
 main { padding: 20px; max-width: 1400px; margin: 0 auto; }
-.wrap { display: grid; gap: 18px; }
+main.is-kanban { max-width: none; }
+.wrap { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
+.wrap > * { min-width: 0; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
 .split { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 18px; align-items: start; }
 .phases { display: grid; gap: 14px; }
@@ -822,16 +824,63 @@ dialog:has(.wide) { width: min(640px, calc(100vw - 24px)); }
 }
 .toolbar select { width: auto; min-width: 170px; font-weight: 600; }
 .toolbar input[type=search] { width: 210px; margin-left: auto; }
-.board { display: grid; grid-template-columns: repeat(var(--cols, 5), minmax(235px, 1fr)); gap: 12px; align-items: start; overflow-x: auto; padding-bottom: 10px; scrollbar-width: thin; }
-.col { background: var(--panel-subtle); border: 1px solid var(--line); border-radius: var(--radius); }
+.board {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  width: 100%;
+  max-width: 100%;
+  padding: 2px 2px 14px;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  cursor: grab;
+}
+.board.panning { cursor: grabbing; user-select: none; }
+.col {
+  flex: 0 0 280px;
+  width: 280px;
+  min-width: 280px;
+  max-height: calc(100vh - 210px);
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-subtle);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  cursor: default;
+}
 .col.col-backlog { border-style: dashed; background: color-mix(in srgb, var(--panel-subtle) 75%, var(--panel)); }
-.col-head { display: flex; align-items: center; gap: 7px; padding: 9px 12px; font-weight: 600; font-size: 12.5px; border-bottom: 1px solid var(--line); }
+.col-head { flex: none; display: flex; align-items: center; gap: 7px; padding: 9px 12px; font-weight: 600; font-size: 12.5px; border-bottom: 1px solid var(--line); }
 .col-head-lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .col-tag {
   font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em;
   padding: 1px 5px; border-radius: 4px; background: var(--panel); color: var(--muted); border: 1px solid var(--line);
 }
 .col-head .count { color: var(--muted); font-weight: 500; font-size: 11.5px; }
+.col-add-ghost {
+  flex: 0 0 210px;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: border-color .12s, color .12s, background .12s;
+}
+.col-add-ghost:hover {
+  border-color: var(--ink);
+  color: var(--text);
+  background: var(--panel-subtle);
+}
 
 .st-icon.col-clr-blue { color: var(--active); }
 .st-icon.col-clr-violet { color: #7c3aed; }
@@ -952,7 +1001,7 @@ select.scope-status-sel.col-clr-rose { color: #be123c; background-color: #fff1f2
 }
 .col-head button { margin-left: auto; border: 0; background: none; cursor: pointer; font-size: 16px; line-height: 1; color: var(--muted); }
 .col-head button:hover { color: var(--text); }
-.col-body { padding: 8px; min-height: 80px; display: grid; gap: 7px; align-content: start; }
+.col-body { padding: 8px; min-height: 88px; display: grid; gap: 7px; align-content: start; overflow-y: auto; scrollbar-width: thin; }
 .tcard {
   position: relative; background: var(--panel); border: 1px solid var(--line);
   border-radius: 6px; padding: 9px 10px; cursor: grab; transition: border-color .12s;
@@ -2442,6 +2491,7 @@ select.scope-status-sel.col-clr-rose { color: #be123c; background-color: #fff1f2
   .tenant-select { max-width: 180px; }
   .admin-row-3 { grid-template-columns: 1fr; }
   .state-seg button span.st-txt { display: none; }
-  .board { grid-template-columns: repeat(var(--cols, 5), 82vw); scroll-snap-type: x mandatory; }
-  .col { scroll-snap-align: start; }
+  .board { scroll-snap-type: x mandatory; }
+  .col { flex: 0 0 82vw; width: 82vw; min-width: 82vw; max-height: calc(100vh - 200px); scroll-snap-align: start; }
+  .col-add-ghost { flex: 0 0 70vw; scroll-snap-align: start; }
 }
