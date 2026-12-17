@@ -5,7 +5,8 @@
   "description": "Multi-tenant Kanban + Timeline phase dengan PostgreSQL & change request.",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test/board.test.js"
   },
   "dependencies": {
     "pg": "^8.13.3"

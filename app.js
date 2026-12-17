@@ -2,9 +2,12 @@
 (() => {
   /* ======================= KONSTANTA & STATE ======================= */
   const DAY = 86400000;
-  const STATUSES = [['todo', 'To Do'], ['doing', 'In Progress'], ['review', 'Review'], ['done', 'Done']];
-  const STATUS_SHORT = { todo: 'Todo', doing: 'Progress', review: 'Review', done: 'Done' };
+  const STATUSES = [['backlog', 'Backlog'], ['todo', 'To Do'], ['doing', 'In Progress'], ['review', 'Review'], ['done', 'Done']];
+  const TIMELINE_STATUSES = STATUSES.filter(([k]) => k !== 'backlog');
+  const STATUS_SHORT = { backlog: 'Backlog', todo: 'Todo', doing: 'Progress', review: 'Review', done: 'Done' };
   const STATUS_LABEL = Object.fromEntries(STATUSES);
+  const TIMELINE_SCOPE_LIMIT = 5;
+  const TIMELINE_CR_LIMIT = 3;
   const PRIO_OPTIONS = [['low', 'Rendah'], ['medium', 'Sedang'], ['high', 'Tinggi']];
   const PHASE_OPTIONS = [['planned', 'Direncanakan'], ['active', 'Berjalan'], ['done', 'Selesai']];
   const PHASE_LABEL = Object.fromEntries(PHASE_OPTIONS);
@@ -69,6 +72,11 @@
     notifEnabled: store.get('notifEnabled') !== '0',
     unreadLogs: 0,
     lastSeenLogTs: '',
+    expandedPhases: new Set(),
+    inboxOpen: false,
+    inboxScope: 'project',
+    returnToInbox: false,
+    readNotifKeys: new Set(),
   };
   let dragging = false;
   let dragId = null;
@@ -196,8 +204,10 @@
   function statusSvg(st) {
     const span = document.createElement('span');
     span.className = 'st-icon';
-    if (st === 'todo') {
-      span.innerHTML = `<svg viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2.2 2"/></svg>`;
+    if (st === 'backlog') {
+      span.innerHTML = `<svg viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.4" stroke-dasharray="1.8 2.2"/></svg>`;
+    } else if (st === 'todo') {
+      span.innerHTML = `<svg viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.4"/></svg>`;
     } else if (st === 'doing') {
       span.innerHTML = `<svg viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.4"/><path d="M7 1.8A5.2 5.2 0 0 1 7 12.2Z" fill="currentColor"/></svg>`;
     } else if (st === 'review') {
@@ -209,6 +219,29 @@
   }
 
   const badge = (text, cls = '') => h('span', { class: ('badge ' + cls).trim() }, text);
+  const mcpBadge = (via, agent = '') => (via === 'mcp'
+    ? h('span', { class: 'badge mcp', title: agent ? `Dilakukan via MCP (${agent})` : 'Dilakukan via MCP Agent' }, agent ? `MCP · ${agent}` : 'MCP')
+    : null);
+
+  async function copyText(text, okMsg = 'Disalin ke clipboard') {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      toast(okMsg);
+      return true;
+    } catch (_) {
+      toast('Gagal menyalin otomatis, salin manual dari kotak teks', true);
+      return false;
+    }
+  }
 
   function renderLinkedText(text) {
     const frag = document.createDocumentFragment();
@@ -232,6 +265,72 @@
   const fmt = (s) => new Date(T(s)).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
   const fmtShort = (s) => new Date(T(s)).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', timeZone: 'UTC' });
   const fmtTime = (ts) => new Date(ts).toLocaleString('id-ID', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  function fmtRelative(ts) {
+    if (!ts) return '';
+    const diff = Date.now() - Date.parse(ts);
+    if (Number.isNaN(diff)) return '';
+    const sec = Math.max(0, Math.floor(diff / 1000));
+    if (sec < 45) return 'baru saja';
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min} mnt lalu`;
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return `${hr} jam lalu`;
+    const d = Math.floor(hr / 24);
+    if (d === 1) return 'kemarin';
+    if (d < 7) return `${d} hari lalu`;
+    return fmtTime(ts);
+  }
+  function dateGroupLabel(ts) {
+    const dt = new Date(ts);
+    if (Number.isNaN(dt.getTime())) return 'Lainnya';
+    const nowD = new Date();
+    const startToday = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate()).getTime();
+    const startTarget = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+    const diffDays = Math.round((startToday - startTarget) / DAY);
+    if (diffDays <= 0) return 'Hari ini';
+    if (diffDays === 1) return 'Kemarin';
+    if (diffDays <= 7) return '7 hari terakhir';
+    return 'Lebih lama';
+  }
+  function avatarTone(name) {
+    const tones = ['tone-blue', 'tone-violet', 'tone-emerald', 'tone-amber', 'tone-rose', 'tone-slate'];
+    let hsh = 0;
+    const s = String(name || 'u');
+    for (let i = 0; i < s.length; i++) hsh = ((hsh << 5) - hsh + s.charCodeAt(i)) | 0;
+    return tones[Math.abs(hsh) % tones.length];
+  }
+  function getNotifReadTs() {
+    const me = (S.me && S.me.user) || 'anon';
+    return store.get(`notifReadTs:${me}`) || '';
+  }
+  function setNotifReadTs(ts) {
+    if (!ts) return;
+    const me = (S.me && S.me.user) || 'anon';
+    const prev = getNotifReadTs();
+    if (!prev || ts > prev) store.set(`notifReadTs:${me}`, ts);
+  }
+  function notifItemKey(it) {
+    return `${it.tenantSlug || ''}|${it.ts || ''}|${it.taskId || ''}|${(it.text || '').slice(0, 32)}`;
+  }
+  function isNotifUnread(it) {
+    if (!it || !it.ts) return false;
+    if (ui.readNotifKeys.has(notifItemKey(it))) return false;
+    const readTs = getNotifReadTs();
+    if (!readTs) return false;
+    return it.ts > readTs;
+  }
+  function syncUnreadFromLogs(logs) {
+    if (!Array.isArray(logs) || !logs.length) return;
+    const readTs = getNotifReadTs();
+    if (!readTs) {
+      // Kunjungan pertama: anggap riwayat lama sudah terbaca agar tidak banjir badge
+      setNotifReadTs(logs[0].ts);
+      ui.unreadLogs = 0;
+    } else {
+      ui.unreadLogs = logs.filter((l) => l.ts > readTs && !ui.readNotifKeys.has(notifItemKey(l))).length;
+    }
+    updateLogBadge();
+  }
   const pad = (n) => String(n).padStart(2, '0');
   const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
   const addDays = (s, n) => new Date(T(s) + n * DAY).toISOString().slice(0, 10);
@@ -251,9 +350,17 @@
     return ps.slice(i + 1).find((p) => p.status !== 'done') || null;
   }
   function stats(p) {
-    const ts = tasksOf(p.id);
-    const done = ts.filter((t) => t.status === 'done').length;
-    return { total: ts.length, done, pct: ts.length ? Math.round((done / ts.length) * 100) : 0 };
+    const all = tasksOf(p.id);
+    const backlog = all.filter((t) => t.status === 'backlog').length;
+    const active = all.filter((t) => t.status !== 'backlog');
+    const done = active.filter((t) => t.status === 'done').length;
+    return {
+      total: active.length,
+      allTotal: all.length,
+      backlog,
+      done,
+      pct: active.length ? Math.round((done / active.length) * 100) : 0,
+    };
   }
   const initials = (n) => (n || '?').split(/[\s._-]+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('');
   const blockersOf = (t) => Array.isArray(t.blockers) ? t.blockers : (t.blocker ? [{ id: 'legacy', text: t.blocker, by: 'tim' }] : []);
@@ -346,6 +453,7 @@
     }
     ui.drawerTaskId = null;
     ui.phaseId = null;
+    ui.expandedPhases.clear();
     S = await api('GET', '/api/state');
     syncTenantFromState(S);
     if (S.log && S.log[0]) ui.lastSeenLogTs = S.log[0].ts;
@@ -364,47 +472,84 @@
     updateNotifButton();
   }
 
+  function kindMiniIcon(kind) {
+    const el = document.createElement('span');
+    el.className = 'inbox-kind-dot kind-' + (kind || 'system');
+    const svgs = {
+      comment: '<svg viewBox="0 0 12 12" fill="none"><path d="M2 2.5h8a1 1 0 0 1 1 1v4.2a1 1 0 0 1-1 1H5.2L2.8 10.5V8.7H2a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1Z" fill="currentColor"/></svg>',
+      blocker: '<svg viewBox="0 0 12 12" fill="none"><path d="M6 1.5 11 10H1L6 1.5Z" fill="currentColor"/><path d="M6 4.6v2.2M6 8.2v.4" stroke="#fff" stroke-width="1.2" stroke-linecap="round"/></svg>',
+      status: '<svg viewBox="0 0 12 12" fill="none"><path d="M2.2 6.2 4.8 8.8 9.8 3.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+      phase: '<svg viewBox="0 0 12 12" fill="none"><rect x="1.5" y="2.5" width="9" height="8" rx="1.3" stroke="currentColor" stroke-width="1.3"/><path d="M1.5 5.2h9M4 1.3v2M8 1.3v2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>',
+      cr: '<svg viewBox="0 0 12 12" fill="none"><path d="M3 1.8v8.4M3 2.2h6.2l-1.3 2.2 1.3 2.2H3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+      task: '<svg viewBox="0 0 12 12" fill="none"><rect x="2.2" y="1.6" width="7.6" height="8.8" rx="1.2" stroke="currentColor" stroke-width="1.3"/><path d="M4.2 4.5h3.6M4.2 6.8h2.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>',
+      system: '<svg viewBox="0 0 12 12" fill="none"><circle cx="6" cy="6" r="4" stroke="currentColor" stroke-width="1.4"/></svg>',
+    };
+    el.innerHTML = svgs[kind] || svgs.system;
+    return el;
+  }
+
   function showNotifBanner(logItem, count = 1) {
     if (!ui.notifEnabled || !logItem) return;
     playNotifChime();
     const task = logItem.taskId ? S.tasks.find((x) => x.id === logItem.taskId) : null;
+    const actor = logItem.by || 'Tim';
+    const action = logItem.action || 'memperbarui';
+    const target = logItem.target || (task ? task.title : '');
+    const detail = logItem.detail || '';
 
     // 1. Browser Desktop Notification (jika diizinkan)
     if ('Notification' in window && Notification.permission === 'granted') {
       try {
+        const bodyTxt = target
+          ? `${actor} ${action} "${target}"${detail ? ` — ${detail}` : ''}`
+          : logItem.text;
         const n = new Notification(
-          count > 1 ? `Project Board (${count} perubahan baru)` : 'Project Board — Update Baru',
-          { body: logItem.text, tag: 'pb-live-notif' },
+          count > 1 ? `Project Board (${count} update baru)` : `Project Board · ${actor}`,
+          { body: bodyTxt, tag: 'pb-live-notif' },
         );
         n.onclick = () => {
           window.focus();
           if (task) openTaskDrawer(task);
+          else openInbox('project');
           n.close();
         };
       } catch (_) { /* abaikan */ }
     }
 
-    // 2. In-App Floating Notification Card
+    // 2. Notion-style In-App Floating Notification Card
     const stack = document.getElementById('notif-stack');
     if (!stack) return;
     const card = h('div', {
-      class: 'notif-card' + (task ? ' is-clickable' : ''),
+      class: 'notif-card' + (task ? ' is-clickable' : '') + (logItem.kind === 'blocker' ? ' is-blocker' : ''),
       onclick: (e) => {
         if (e.target.closest('.notif-close')) return;
         if (task) openTaskDrawer(task);
+        else openInbox('project');
         card.remove();
       },
     },
-    h('div', { class: 'notif-head' },
-      h('span', {}, count > 1 ? `${count} Perubahan Baru` : 'Perubahan Baru'),
-      h('button', {
-        type: 'button',
-        class: 'notif-close',
-        title: 'Tutup notifikasi',
-        onclick: (e) => { e.stopPropagation(); card.remove(); },
-      }, '×')),
-    h('div', { class: 'notif-body' }, logItem.text),
-    task && h('div', { class: 'notif-action' }, `Buka #${task.id} →`));
+    h('div', { class: 'notif-card-row' },
+      h('div', { class: 'inbox-avatar-wrap' },
+        h('span', { class: 'inbox-avatar ' + avatarTone(actor) }, initials(actor)),
+        kindMiniIcon(logItem.kind || 'task')),
+      h('div', { class: 'notif-card-main' },
+        h('div', { class: 'notif-head' },
+          h('div', { class: 'notif-headline' },
+            h('strong', {}, actor),
+            h('span', { class: 'muted' }, ` ${action}`),
+            mcpBadge(logItem.via, logItem.agent)),
+          h('button', {
+            type: 'button',
+            class: 'notif-close',
+            title: 'Tutup notifikasi',
+            onclick: (e) => { e.stopPropagation(); card.remove(); },
+          }, '×')),
+        target && h('div', { class: 'notif-target' }, target),
+        detail && h('div', { class: 'notif-quote' + (logItem.kind === 'blocker' ? ' is-blocker' : '') }, detail),
+        !target && !detail && h('div', { class: 'notif-body' }, logItem.text),
+        h('div', { class: 'notif-foot' },
+          count > 1 && h('span', { class: 'muted' }, `+${count - 1} update lainnya`),
+          h('span', { class: 'notif-action' }, task ? `Buka card #${task.id} →` : 'Buka Inbox →')))));
 
     stack.prepend(card);
     while (stack.children.length > 3) stack.lastElementChild.remove();
@@ -466,6 +611,123 @@
     const isSuper = Boolean((S.me && S.me.isSuperAdmin) || me === 'admin');
     const isEnvSuper = Boolean(S.me && S.me.isEnvSuperAdmin);
     const assignedTenants = Array.isArray(S.tenants) ? S.tenants.map((t) => t.name).join(', ') : '-';
+    const mcpEndpoint = `${window.location.origin}/mcp`;
+
+    /* --- MCP API Key Section --- */
+    const mcpErr = h('div', { class: 'form-err', hidden: true });
+    const mcpListWrap = h('div', { class: 'mcp-key-list' }, h('div', { class: 'muted small' }, 'Memuat MCP key…'));
+    const newKeyBox = h('div', { class: 'mcp-new-key-box', hidden: true });
+    const labelIn = h('input', {
+      placeholder: 'Label agent (mis: Antigravity Laptop / Cursor / Claude)',
+      maxlength: 60,
+    });
+    const createKeyBtn = h('button', { type: 'submit', class: 'btn primary small' }, '+ Buat Key');
+
+    const buildClientConfig = (token) => JSON.stringify({
+      mcpServers: {
+        'project-board': {
+          url: mcpEndpoint,
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        },
+      },
+    }, null, 2);
+
+    const renderNewKey = (rawKey, label) => {
+      const cfg = buildClientConfig(rawKey);
+      newKeyBox.hidden = false;
+      newKeyBox.replaceChildren(
+        h('div', { class: 'mcp-new-key-head' },
+          h('strong', {}, `Key baru dibuat (${label})`),
+          h('span', { class: 'small' }, 'Simpan sekarang — hanya ditampilkan 1 kali.')),
+        h('code', { class: 'mcp-token-code' }, rawKey),
+        h('div', { class: 'mcp-new-key-actions' },
+          h('button', {
+            type: 'button',
+            class: 'btn xs primary',
+            onclick: () => copyText(rawKey, 'MCP API Key disalin'),
+          }, 'Salin Key'),
+          h('button', {
+            type: 'button',
+            class: 'btn xs',
+            onclick: () => copyText(cfg, 'Config JSON MCP disalin'),
+          }, 'Salin Config JSON')));
+    };
+
+    const renderKeysList = (keys) => {
+      if (!Array.isArray(keys) || !keys.length) {
+        mcpListWrap.replaceChildren(h('div', { class: 'muted small' }, 'Belum ada MCP API Key. Buat key agar AI agent Anda bisa mengakses board ini.'));
+        return;
+      }
+      mcpListWrap.replaceChildren(
+        ...keys.map((k) => {
+          const usedInfo = k.lastUsedAt
+            ? `Terakhir dipakai ${fmtTime(k.lastUsedAt)}${k.lastAgent ? ` (${k.lastAgent})` : ''}`
+            : 'Belum pernah dipakai';
+          return h('div', { class: 'mcp-key-row' },
+            h('div', { class: 'mcp-key-main' },
+              h('div', { class: 'mcp-key-title' },
+                h('strong', {}, k.label),
+                h('code', { class: 'mcp-prefix' }, `${k.prefix}…`)),
+              h('div', { class: 'mcp-key-sub' }, `Dibuat ${fmtShort(k.createdAt.slice(0, 10))} · ${usedInfo}`)),
+            h('button', {
+              type: 'button',
+              class: 'btn xs danger',
+              onclick: safe(async () => {
+                if (!confirm(`Cabut MCP key "${k.label}"? Agent yang memakai key ini tidak akan bisa mengakses board lagi.`)) return;
+                const res = await api('DELETE', `/api/auth/mcp-keys/${k.id}`);
+                renderKeysList(res.keys);
+                toast(`MCP key "${k.label}" dicabut`);
+              }),
+            }, 'Cabut'));
+        }),
+      );
+    };
+
+    const mcpSection = h('div', { class: 'mcp-box' },
+      h('div', { class: 'mcp-box-head' },
+        h('h3', {}, 'Akses MCP (AI Agent)'),
+        badge('Streamable HTTP', 'mcp')),
+      h('p', { class: 'small muted' }, 'Hubungkan Antigravity, Cursor, Claude Code, atau agent lain menggunakan key milik akun Anda. Setiap aksi lewat MCP otomatis ditandai di Riwayat & Komentar.'),
+      h('div', { class: 'mcp-endpoint-row' },
+        h('span', { class: 'small muted' }, 'Endpoint:'),
+        h('code', {}, mcpEndpoint),
+        h('button', {
+          type: 'button',
+          class: 'btn xs',
+          onclick: () => copyText(mcpEndpoint, 'Endpoint MCP disalin'),
+        }, 'Salin URL')),
+      h('form', {
+        class: 'mcp-create-form',
+        onsubmit: async (e) => {
+          e.preventDefault();
+          mcpErr.hidden = true;
+          createKeyBtn.disabled = true;
+          try {
+            const lbl = labelIn.value.trim() || 'AI Agent';
+            const res = await api('POST', '/api/auth/mcp-keys', { label: lbl });
+            labelIn.value = '';
+            renderNewKey(res.key, res.item.label);
+            renderKeysList(res.keys);
+            toast('MCP API Key dibuat');
+          } catch (ex) {
+            mcpErr.textContent = ex.message;
+            mcpErr.hidden = false;
+          } finally {
+            createKeyBtn.disabled = false;
+          }
+        },
+      }, labelIn, createKeyBtn),
+      mcpErr,
+      newKeyBox,
+      mcpListWrap);
+
+    api('GET', '/api/auth/mcp-keys')
+      .then((res) => renderKeysList(res.keys))
+      .catch((ex) => {
+        mcpListWrap.replaceChildren(h('div', { class: 'form-err' }, ex.message));
+      });
 
     let pwdSection = null;
     if (!isEnvSuper) {
@@ -510,9 +772,10 @@
     }
 
     dlg.replaceChildren(
-      h('div', { class: 'dlg-in' },
+      h('div', { class: 'dlg-in wide' },
         h('h2', {}, me),
         h('p', { class: 'intro' }, `Role: ${isSuper ? 'Admin' : 'User'} · Project: ${assignedTenants}`),
+        mcpSection,
         pwdSection,
         h('div', { class: 'actions-row' },
           h('button', { type: 'button', class: 'btn', onclick: () => dlg.close() }, 'Tutup'),
@@ -695,6 +958,7 @@
   function closeTaskDrawer(pushUrl = true) {
     ui.drawerTaskId = null;
     ui.addingBlocker = false;
+    ui.returnToInbox = false;
     document.querySelectorAll('.tcard.is-selected').forEach((el) => {
       el.classList.remove('is-selected');
       const tag = el.querySelector('.tcard-active-tag');
@@ -736,9 +1000,18 @@
       await mutate('PATCH', `/api/tasks/${t.id}`, patch);
     });
 
-    // Top bar dengan tombol Copy Link & Refresh
+    // Top bar dengan tombol Kembali ke Inbox, Copy Link & Refresh
     const topBar = h('div', { class: 'drawer-top' },
       h('div', { class: 'drawer-top-left' },
+        ui.returnToInbox && h('button', {
+          type: 'button',
+          class: 'btn xs',
+          onclick: () => {
+            ui.returnToInbox = false;
+            closeTaskDrawer();
+            openInbox(ui.inboxScope || 'project');
+          },
+        }, '← Inbox'),
         h('span', { style: { fontWeight: '600', color: 'var(--text-sec)' } }, ph ? ph.name : 'Phase'),
         h('span', {}, '/'),
         h('button', {
@@ -777,7 +1050,7 @@
       placeholder: 'Judul Scope / Ticket...',
       onblur: () => {
         const val = titleIn.value.trim();
-        if (val && val !== t.title) patchField({ title: val });
+        if (val && val !== t.title) patchField({ title: val, expectedUpdatedAt: t.updatedAt });
       },
       onkeydown: (e) => {
         if (e.key === 'Enter') { e.preventDefault(); titleIn.blur(); }
@@ -838,7 +1111,7 @@
       maxlength: 4000,
       placeholder: 'Tulis deskripsi, spesifikasi, atau catatan context (otomatis disimpan saat selesai ketik)...',
       onblur: () => {
-        if (descIn.value !== (t.desc || '')) patchField({ desc: descIn.value });
+        if (descIn.value !== (t.desc || '')) patchField({ desc: descIn.value, expectedUpdatedAt: t.updatedAt });
       },
     }, t.desc || '');
 
@@ -922,7 +1195,9 @@
           blockers.map((b) => h('li', { class: 'blocker-item' },
             h('div', { class: 'blocker-item-main' },
               h('span', {}, b.text),
-              b.by && h('span', { class: 'blocker-item-by' }, `· ${b.by}`)),
+              b.by && h('span', { class: 'blocker-item-by' }, `· ${b.by}`),
+              b.via === 'mcp' && ' ',
+              mcpBadge(b.via, b.agent)),
             h('button', {
               type: 'button', class: 'btn xs',
               title: 'Tandai blocker ini selesai',
@@ -965,6 +1240,7 @@
               h('div', { class: 'comment-main' },
                 h('div', { class: 'comment-head' },
                   h('span', { class: 'comment-user' }, c.user),
+                  mcpBadge(c.via, c.agent),
                   h('time', { class: 'comment-time' }, fmtTime(c.ts)),
                   h('button', {
                     type: 'button', class: 'comment-del', title: 'Hapus komentar',
@@ -979,6 +1255,11 @@
     const body = h('div', { class: 'drawer-body' },
       h('div', {},
         titleIn,
+        (t.updatedVia === 'mcp' || t.createdVia === 'mcp') && h('div', { class: 'drawer-mcp-note' },
+          mcpBadge('mcp', t.updatedVia === 'mcp' ? t.updatedAgent : t.createdAgent),
+          h('span', {}, t.updatedVia === 'mcp'
+            ? `Update terakhir oleh ${t.updatedBy || 'user'} (${fmtTime(t.updatedAt)})`
+            : `Dibuat oleh ${t.createdBy || 'user'} (${fmtTime(t.createdAt)})`)),
         t.origin === 'change' && cr && h('p', { class: 'muted small', style: { marginTop: '6px' } },
           `Masuk lewat Change Request${cr.requestedBy ? ' dari ' + cr.requestedBy : ''}${cr.decisionNote ? ' — ' + cr.decisionNote : ''}.`)),
       propGrid,
@@ -1289,6 +1570,93 @@
       emptyText: 'Tidak ada user ditemukan.',
     });
 
+    const TEAMS_EVENT_OPTS = [
+      ['blocker', 'Blocker'],
+      ['comment', 'Komentar'],
+      ['cr', 'Change Request'],
+      ['status', 'Perubahan Status'],
+      ['task', 'Task / Ide Baru & Hapus'],
+      ['phase', 'Timeline & Phase'],
+    ];
+    const existingTeams = (proj && proj.teamsWebhook) || {};
+    const teamsEventsSet = new Set(
+      Array.isArray(existingTeams.events) ? existingTeams.events : ['blocker', 'comment', 'cr', 'status'],
+    );
+    const teamsEnabledIn = h('input', {
+      type: 'checkbox',
+      checked: Boolean(existingTeams.enabled && existingTeams.url),
+    });
+    const teamsUrlIn = h('input', {
+      type: 'url',
+      value: existingTeams.url || '',
+      placeholder: 'https://...powerplatform.com/... (URL dari Teams Workflows)',
+      maxlength: 2000,
+      oninput: () => {
+        if (teamsUrlIn.value.trim() && !teamsEnabledIn.checked && !existingTeams.url) {
+          teamsEnabledIn.checked = true;
+        }
+      },
+    });
+    const teamsTestMsg = h('div', { class: 'small', hidden: true });
+    const teamsTestBtn = isEdit ? h('button', {
+      type: 'button',
+      class: 'btn xs',
+      onclick: async () => {
+        const u = teamsUrlIn.value.trim();
+        if (!u) {
+          teamsTestMsg.textContent = 'Tempel URL Teams Workflows terlebih dahulu.';
+          teamsTestMsg.className = 'small teams-test-err';
+          teamsTestMsg.hidden = false;
+          return;
+        }
+        teamsTestBtn.disabled = true;
+        teamsTestMsg.textContent = 'Mengirim kartu tes ke Microsoft Teams…';
+        teamsTestMsg.className = 'small muted';
+        teamsTestMsg.hidden = false;
+        try {
+          const r = await api('POST', `/api/admin/tenants/${proj.slug}/test-teams`, {
+            url: u,
+            publicUrl: window.location.origin,
+          });
+          teamsTestMsg.textContent = '✓ ' + (r.message || 'Berhasil dikirim ke Teams!');
+          teamsTestMsg.className = 'small teams-test-ok';
+        } catch (ex) {
+          teamsTestMsg.textContent = '✕ ' + ex.message;
+          teamsTestMsg.className = 'small teams-test-err';
+        } finally {
+          teamsTestBtn.disabled = false;
+        }
+      },
+    }, 'Test Kirim ke Teams') : null;
+
+    const teamsEventChecks = h('div', { class: 'teams-events-grid' },
+      TEAMS_EVENT_OPTS.map(([evKey, evLbl]) => {
+        const cb = h('input', {
+          type: 'checkbox',
+          checked: teamsEventsSet.has(evKey),
+          onchange: (e) => {
+            if (e.target.checked) teamsEventsSet.add(evKey);
+            else teamsEventsSet.delete(evKey);
+          },
+        });
+        return h('label', { class: 'teams-ev-item' }, cb, h('span', {}, evLbl));
+      }));
+
+    const teamsSection = h('div', { class: 'teams-cfg-box' },
+      h('div', { class: 'teams-cfg-head' },
+        h('label', { class: 'field check', style: { margin: 0 } },
+          teamsEnabledIn,
+          h('span', { style: { fontWeight: '600' } }, 'Notifikasi Microsoft Teams (Workflows)')),
+        teamsTestBtn),
+      h('label', { class: 'field' },
+        h('span', {}, 'Webhook URL'),
+        teamsUrlIn,
+        h('small', {}, 'Tempel URL dari Teams Workflows ("Post to a chat/channel when a webhook request is received").')),
+      h('div', { class: 'field' },
+        h('span', {}, 'Kirim notifikasi untuk event:'),
+        teamsEventChecks),
+      teamsTestMsg);
+
     const err = h('div', { class: 'form-err', hidden: true });
     const submitBtn = h('button', { type: 'submit', class: 'btn primary' }, isEdit ? 'Simpan' : 'Buat Project');
 
@@ -1310,6 +1678,12 @@
             desc: descIn.value.trim(),
             links,
             members: Array.from(selectedMembers),
+            teamsWebhook: {
+              enabled: teamsEnabledIn.checked,
+              url: teamsUrlIn.value.trim(),
+              events: Array.from(teamsEventsSet),
+              publicUrl: window.location.origin,
+            },
           };
           const res = isEdit
             ? await api('PATCH', `/api/admin/tenants/${proj.slug}`, payload)
@@ -1333,6 +1707,7 @@
     h('div', { class: 'field' },
       h('span', {}, 'Anggota Project'),
       memberDropdown),
+    teamsSection,
     err,
     h('div', { class: 'actions-row' },
       h('button', { type: 'button', class: 'btn', onclick: () => dlg.close() }, 'Batal'),
@@ -1478,7 +1853,9 @@
 
             return h('div', { class: 'data-row' },
               h('div', { class: 'data-main' },
-                h('div', { class: 'data-title' }, h('span', {}, t.name)),
+                h('div', { class: 'data-title' },
+                  h('span', {}, t.name),
+                  t.teamsWebhook && t.teamsWebhook.enabled && t.teamsWebhook.url && badge('Teams', 'st-active')),
                 h('div', { class: 'data-sub' }, metaParts.join(' · '))),
               h('div', { class: 'data-actions' },
                 h('button', {
@@ -1542,9 +1919,9 @@
           pagedUsers.map((u) => {
             const isEnvRoot = Boolean(u.isEnvSuperAdmin);
             const isSuperUser = u.role === 'superadmin' || isEnvRoot;
-            const subText = isSuperUser
+            const subText = (isSuperUser
               ? 'Akses semua project'
-              : `${u.tenants.length} project`;
+              : `${u.tenants.length} project`) + (u.mcpKeysCount > 0 ? ` · ${u.mcpKeysCount} MCP key` : '');
 
             return h('div', { class: 'data-row' },
               h('div', { class: 'data-main' },
@@ -1581,11 +1958,17 @@
           onclick: () => { ui.userPage++; render(); },
         }, '→')));
 
+    const mem = overview.memory;
+    const storageLabel = overview.storage === 'postgresql' ? 'PostgreSQL' : 'Local File';
     return h('div', { class: 'wrap' },
       overview.storage !== 'postgresql' && h('div', { class: 'form-err' },
         overview.pgConfigured
           ? `PostgreSQL gagal terhubung (${overview.pgError || 'cek konfigurasi DB'}). Saat ini berjalan di Local File sementara (data akan hilang saat container di-redeploy).`
           : 'Database PostgreSQL belum terdeteksi di environment. Saat ini berjalan di Local File sementara (data akan hilang saat container di-redeploy).'),
+      mem && h('div', { class: 'admin-sys-bar' },
+        h('span', {}, `Storage: ${storageLabel}`),
+        h('span', {}, `RAM: ${mem.rssMb} MB (Heap ${mem.heapUsedMb} MB)`),
+        h('span', {}, `Endpoint MCP: ${window.location.origin}/mcp`)),
       h('div', { class: 'admin-grid' },
         h('section', { class: 'panel admin-panel' },
           h('div', { class: 'admin-panel-head' },
@@ -1685,15 +2068,23 @@
   }
 
   function taskDialog(ph, status = 'todo') {
-    if (ph.locked) return crDialog(ph.id);
+    const isBacklog = status === 'backlog';
+    if (ph.locked && !isBacklog) return crDialog(ph.id);
     const projectUsers = envUsers();
     const selectedPics = new Set();
     return openForm({
-      title: `Task Baru · ${ph.name}`,
+      title: isBacklog ? `Ide Baru (Backlog) · ${ph.name}` : `Task Baru · ${ph.name}`,
+      intro: isBacklog ? 'Catat ide atau rencana fitur di kolom Backlog Kanban tanpa mengganggu scope aktif phase.' : null,
       fields: [
-        { name: 'title', label: 'Judul Scope / Ticket', required: true, maxlength: 200 },
+        {
+          name: 'title',
+          label: isBacklog ? 'Judul Ide / Backlog' : 'Judul Scope / Ticket',
+          required: true,
+          maxlength: 200,
+          placeholder: isBacklog ? 'Contoh: Mode offline / integrasi notifikasi WA...' : '',
+        },
         { name: 'desc', label: 'Deskripsi', type: 'textarea', maxlength: 4000, placeholder: 'Tulis deskripsi atau catatan spesifikasi...' },
-        { name: 'priority', label: 'Prioritas', type: 'select', options: PRIO_OPTIONS, value: 'medium' },
+        { name: 'priority', label: 'Prioritas', type: 'select', options: PRIO_OPTIONS, value: isBacklog ? 'low' : 'medium' },
         {
           type: 'custom',
           render: () => h('div', { class: 'field' },
@@ -1708,7 +2099,7 @@
         },
         { name: 'due', label: 'Deadline', type: 'date' },
       ],
-      submit: 'Tambah',
+      submit: isBacklog ? 'Simpan ke Backlog' : 'Tambah',
       onSubmit: (v) => {
         const assignees = Array.from(selectedPics);
         return mutate('POST', '/api/tasks', {
@@ -1791,54 +2182,143 @@
   });
 
   function logDialog(defaultScope) {
-    notifDialog(typeof defaultScope === 'string' ? defaultScope : 'project');
+    openInbox(typeof defaultScope === 'string' ? defaultScope : 'project');
   }
 
-  function notifDialog(initialScope = 'project') {
-    ui.unreadLogs = 0;
-    updateLogBadge();
-
+  function trashDialog() {
     const dlg = $('#dlg');
-    const PAGE_LIMIT = 20;
+    const isSuper = Boolean((S.me && S.me.isSuperAdmin) || (S.me && S.me.user === 'admin'));
+    const listEl = h('div', { class: 'notif-feed-list' }, h('div', { class: 'empty', style: { padding: '24px' } }, 'Memuat Sampah…'));
+
+    const loadTrash = async () => {
+      try {
+        const res = await api('GET', '/api/trash');
+        const items = Array.isArray(res.items) ? res.items : [];
+        if (!items.length) {
+          listEl.replaceChildren(h('div', { class: 'empty', style: { padding: '24px' } }, 'Sampah kosong. Item yang dihapus tersimpan di sini selama 30 hari.'));
+          return;
+        }
+        listEl.replaceChildren(
+          ...items.map((it) => {
+            const title = it.type === 'phase' ? (it.item && it.item.name) : (it.item && it.item.title);
+            const subParts = [
+              it.type === 'phase'
+                ? `Phase${it.tasks && it.tasks.length ? ` · ${it.tasks.length} item di dalamnya` : ''}`
+                : `Task${it.phaseName ? ` · ${it.phaseName}` : ''}`,
+              it.deletedBy ? `dihapus oleh ${it.deletedBy}` : '',
+              it.deletedAt ? fmtTime(it.deletedAt) : '',
+            ].filter(Boolean);
+            return h('div', { class: 'data-row' },
+              h('div', { class: 'data-main' },
+                h('div', { class: 'data-title' },
+                  badge(it.type === 'phase' ? 'Phase' : 'Task', it.type === 'phase' ? 'st-active' : ''),
+                  h('span', {}, title || '(Tanpa judul)'),
+                  mcpBadge(it.deletedVia, it.deletedAgent)),
+                h('div', { class: 'data-sub' }, subParts.join(' · '))),
+              h('div', { class: 'data-actions' },
+                h('button', {
+                  type: 'button',
+                  class: 'btn xs primary',
+                  onclick: safe(async () => {
+                    await mutate('POST', `/api/trash/${it.id}/restore`, {});
+                    toast(`"${title}" dipulihkan`);
+                    await loadTrash();
+                  }),
+                }, 'Pulihkan'),
+                isSuper && h('button', {
+                  type: 'button',
+                  class: 'btn xs danger',
+                  onclick: safe(async () => {
+                    if (!confirm(`Hapus permanen "${title}"? Tidak dapat dikembalikan lagi.`)) return;
+                    await mutate('DELETE', `/api/trash/${it.id}`);
+                    toast('Dihapus permanen');
+                    await loadTrash();
+                  }),
+                }, 'Hapus Permanen')));
+          }),
+        );
+      } catch (e) {
+        listEl.replaceChildren(h('div', { class: 'form-err' }, e.message));
+      }
+    };
+
+    dlg.replaceChildren(
+      h('div', { class: 'dlg-in wide' },
+        h('h2', {}, 'Sampah (Pemulihan 30 Hari)'),
+        h('p', { class: 'intro' }, 'Task atau phase yang terhapus (baik manual maupun lewat MCP) dapat dipulihkan kembali dari sini.'),
+        listEl,
+        h('div', { class: 'actions' },
+          h('button', { type: 'button', class: 'btn', onclick: () => dlg.close() }, 'Tutup'))));
+    dlg.showModal();
+    loadTrash();
+  }
+
+  function closeInbox() {
+    ui.inboxOpen = false;
+    const panel = $('#inbox');
+    const bd = $('#inbox-backdrop');
+    if (panel) {
+      panel.hidden = true;
+      panel.replaceChildren();
+    }
+    if (bd) bd.hidden = true;
+  }
+
+  function openInbox(initialScope = 'project') {
+    const panel = $('#inbox');
+    const bd = $('#inbox-backdrop');
+    if (!panel || !bd) return;
+
+    ui.inboxOpen = true;
+    ui.inboxScope = initialScope;
+
+    const PAGE_LIMIT = 25;
     const multiProjects = Array.isArray(S.tenants) && S.tenants.length > 1;
     let scope = initialScope;
+    let kind = 'all';
+    let onlyUnread = false;
     let query = '';
     let currentPage = 1;
-    let totalPages = 1;
     let totalItems = 0;
     let hasMore = false;
     let isLoading = false;
+    let latestServerTs = '';
     let loadedItems = [];
 
-    const fmtTs = (ts) => new Date(ts).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' });
+    const fmtFullTs = (ts) => new Date(ts).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' });
+    const listEl = h('div', { class: 'inbox-feed' });
+    const footEl = h('div', { class: 'inbox-foot' }, h('span', { class: 'muted small' }, 'Memuat…'));
 
-    const listEl = h('div', { class: 'notif-feed-list' });
-    const pagerInfo = h('span', {}, 'Memuat…');
-    const prevBtn = h('button', {
-      type: 'button', class: 'btn xs',
-      onclick: () => { if (currentPage > 1 && !isLoading) fetchPage(currentPage - 1, false); },
-    }, '←');
-    const pageLabel = h('span', {}, '1 / 1');
-    const nextBtn = h('button', {
-      type: 'button', class: 'btn xs',
-      onclick: () => { if (currentPage < totalPages && !isLoading) fetchPage(currentPage + 1, false); },
-    }, '→');
-
-    const pagerEl = h('div', { class: 'pager', style: { marginTop: '8px' } },
-      pagerInfo,
-      h('div', { class: 'pager-btns' }, prevBtn, pageLabel, nextBtn));
-
-    // Infinite scroll handler: saat scroll mendekati bawah, muat halaman berikutnya otomatis
     listEl.addEventListener('scroll', () => {
-      if (isLoading || !hasMore) return;
-      if (listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 48) {
+      if (isLoading || !hasMore || onlyUnread) return;
+      if (listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 60) {
         fetchPage(currentPage + 1, true);
       }
     });
 
+    const markAllRead = () => {
+      const ts = latestServerTs || (loadedItems[0] && loadedItems[0].ts) || (S.log && S.log[0] && S.log[0].ts) || nowIso();
+      setNotifReadTs(ts);
+      ui.unreadLogs = 0;
+      updateLogBadge();
+      renderItems();
+      toast('Semua notifikasi ditandai sudah dibaca');
+    };
+
+    const nowIso = () => new Date().toISOString();
+
     const openFromNotif = async (item) => {
-      if (!item.taskId) return;
-      dlg.close();
+      ui.readNotifKeys.add(notifItemKey(item));
+      if (ui.unreadLogs > 0) {
+        ui.unreadLogs = Math.max(0, ui.unreadLogs - 1);
+        updateLogBadge();
+      }
+      if (!item.taskId) {
+        renderItems();
+        return;
+      }
+      ui.returnToInbox = true;
+      closeInbox();
       if (item.tenantSlug && item.tenantSlug !== currentTenantSlug()) {
         ui.pendingRouteTaskId = item.taskId;
         await switchTenant(item.tenantSlug, true, 'kanban');
@@ -1847,69 +2327,132 @@
       } else {
         const found = (S.tasks || []).find((x) => x.id === item.taskId);
         if (found) openTaskDrawer(found);
-        else toast(`Card #${item.taskId} sudah tidak ada`, true);
+        else toast(`Card #${item.taskId} sudah tidak ada (cek Sampah jika terhapus)`, true);
       }
     };
 
-    function renderItems() {
-      if (!loadedItems.length && !isLoading) {
-        listEl.replaceChildren(
-          h('div', { class: 'empty', style: { padding: '28px 14px' } },
-            scope === 'mine'
-              ? 'Belum ada notifikasi yang terkait langsung dengan tugas / PIC Anda.'
-              : 'Belum ada riwayat aktivitas.'),
-        );
-      } else {
-        const rows = loadedItems.map((it) => {
-          const canOpen = Boolean(it.taskId);
-          return h('div', {
-            class: 'notif-feed-item' + (canOpen ? ' is-clickable' : '') + (it.isPic ? ' is-mine' : ''),
-            title: canOpen ? `Klik untuk membuka card #${it.taskId}` : '',
-            onclick: canOpen ? () => openFromNotif(it) : null,
-          },
-          h('div', { class: 'notif-feed-meta' },
-            h('time', {}, fmtTs(it.ts)),
-            (scope === 'all' || multiProjects) && it.tenantName && badge(it.tenantName, ''),
-            it.isPic && badge('PIC Anda', 'st-active'),
-            it.taskId && badge(`#${it.taskId} ↗`, '')),
-          h('div', { class: 'notif-feed-text' }, it.text));
-        });
+    function renderDetailBlock(it) {
+      if (it.kind === 'status' && it.toStatus) {
+        return h('div', { class: 'inbox-status-pill st-' + it.toStatus },
+          statusSvg(it.toStatus),
+          h('span', {}, STATUS_LABEL[it.toStatus] || it.detail || it.toStatus));
+      }
+      if (it.kind === 'comment' && it.detail) {
+        return h('div', { class: 'inbox-quote' }, renderLinkedText(it.detail));
+      }
+      if (it.kind === 'blocker' && it.detail) {
+        const resolved = it.action && it.action.includes('menyelesaikan');
+        return h('div', { class: 'inbox-quote ' + (resolved ? 'is-resolved' : 'is-blocker') },
+          h('span', { class: 'inbox-quote-lbl' }, resolved ? '✓ ' : 'Blocker: '),
+          renderLinkedText(it.detail));
+      }
+      if (it.kind === 'cr' && it.detail) {
+        return h('div', { class: 'inbox-quote is-cr' }, renderLinkedText(it.detail));
+      }
+      if (it.detail) {
+        return h('div', { class: 'inbox-detail-line' }, renderLinkedText(it.detail));
+      }
+      return null;
+    }
 
-        if (isLoading) {
-          rows.push(h('div', { class: 'notif-feed-more' }, 'Memuat lebih banyak…'));
-        } else if (hasMore) {
-          rows.push(h('div', {
-            class: 'notif-feed-more',
-            style: { cursor: 'pointer' },
-            onclick: () => fetchPage(currentPage + 1, true),
-          }, 'Scroll ke bawah atau klik untuk muat lebih banyak ↓'));
+    function renderInboxRow(it) {
+      const unread = isNotifUnread(it);
+      const actor = it.by || 'Sistem';
+      const canOpen = Boolean(it.taskId);
+      const targetLabel = it.target || it.taskTitle || '';
+      const isTargetTask = Boolean(it.taskId || it.kind === 'comment' || it.kind === 'blocker' || it.kind === 'status' || it.kind === 'task');
+      const liveStatus = it.taskStatus && STATUS_LABEL[it.taskStatus];
+
+      return h('div', {
+        class: 'inbox-item' + (unread ? ' is-unread' : '') + (canOpen ? ' is-clickable' : ''),
+        onclick: () => openFromNotif(it),
+      },
+      h('div', { class: 'inbox-unread-col' },
+        unread && h('span', { class: 'inbox-unread-dot', title: 'Belum dibaca' })),
+      h('div', { class: 'inbox-avatar-wrap' },
+        h('span', { class: 'inbox-avatar ' + avatarTone(actor), title: actor }, initials(actor)),
+        kindMiniIcon(it.kind)),
+      h('div', { class: 'inbox-content' },
+        h('div', { class: 'inbox-line-head' },
+          h('span', { class: 'inbox-actor' }, actor),
+          h('span', { class: 'inbox-verb' }, it.action || 'aktivitas'),
+          mcpBadge(it.via, it.agent),
+          h('time', { class: 'inbox-time', title: fmtFullTs(it.ts) }, fmtRelative(it.ts))),
+        targetLabel && h('div', { class: 'inbox-target-row' },
+          h('span', { class: 'inbox-target-title' }, targetLabel),
+          it.taskId && h('span', { class: 'inbox-target-id' }, `#${it.taskId}`),
+          liveStatus && it.kind !== 'status' && h('span', { class: 'inbox-mini-st st-' + it.taskStatus }, liveStatus),
+          it.isPic && h('span', { class: 'inbox-pic-tag' }, 'PIC')),
+        renderDetailBlock(it),
+        (multiProjects || it.phaseName) && h('div', { class: 'inbox-submeta' },
+          (scope !== 'project' || multiProjects) && it.tenantName && h('span', {}, it.tenantName),
+          it.phaseName && h('span', {}, it.phaseName),
+          !canOpen && isTargetTask && h('span', { class: 'muted' }, 'Card sudah dihapus'))));
+    }
+
+    function renderItems() {
+      const visible = onlyUnread ? loadedItems.filter(isNotifUnread) : loadedItems;
+      const unreadCount = loadedItems.filter(isNotifUnread).length;
+      unreadChip.textContent = unreadCount > 0 ? `Belum dibaca (${unreadCount})` : 'Belum dibaca';
+
+      if (!visible.length && !isLoading) {
+        listEl.replaceChildren(
+          h('div', { class: 'inbox-empty' },
+            h('div', { class: 'inbox-empty-title' }, onlyUnread ? 'Semua sudah terbaca' : 'Belum ada aktivitas'),
+            h('p', { class: 'muted small' },
+              onlyUnread
+                ? 'Tidak ada notifikasi baru yang belum dibaca.'
+                : (scope === 'mine'
+                    ? 'Belum ada komentar, blocker, atau tugas yang terkait langsung dengan akun Anda.'
+                    : 'Coba ubah filter kategori atau kata kunci pencarian.'))));
+      } else {
+        const nodes = [];
+        let lastGroup = '';
+        for (const it of visible) {
+          const grp = dateGroupLabel(it.ts);
+          if (grp !== lastGroup) {
+            lastGroup = grp;
+            nodes.push(h('div', { class: 'inbox-date-sep' }, grp));
+          }
+          nodes.push(renderInboxRow(it));
         }
-        listEl.replaceChildren(...rows);
+        if (isLoading) {
+          nodes.push(h('div', { class: 'inbox-more' }, 'Memuat…'));
+        } else if (hasMore && !onlyUnread) {
+          nodes.push(h('button', {
+            type: 'button',
+            class: 'inbox-more-btn',
+            onclick: () => fetchPage(currentPage + 1, true),
+          }, 'Muat aktivitas lebih lama ↓'));
+        }
+        listEl.replaceChildren(...nodes);
       }
 
-      pagerInfo.textContent = totalItems
-        ? `Menampilkan ${loadedItems.length} dari ${totalItems} update`
-        : '0 update';
-      pageLabel.textContent = `${currentPage} / ${totalPages}`;
-      prevBtn.disabled = currentPage <= 1 || isLoading;
-      nextBtn.disabled = currentPage >= totalPages || isLoading;
+      footEl.replaceChildren(
+        h('span', { class: 'muted small' }, totalItems ? `${visible.length} dari ${totalItems} aktivitas` : '0 aktivitas'),
+        h('span', { class: 'muted small' }, 'Klik item untuk langsung buka card'));
     }
 
     async function fetchPage(page, append = false) {
       isLoading = true;
-      if (append) renderItems();
+      if (!append && !loadedItems.length) {
+        listEl.replaceChildren(h('div', { class: 'inbox-more' }, 'Memuat Inbox…'));
+      } else if (append) {
+        renderItems();
+      }
       try {
         const params = new URLSearchParams({
           scope,
+          kind,
           page: String(page),
           limit: String(PAGE_LIMIT),
           q: query,
         });
         const res = await api('GET', `/api/notifications?${params.toString()}`);
         currentPage = res.page || 1;
-        totalPages = res.totalPages || 1;
         totalItems = res.total || 0;
         hasMore = Boolean(res.hasMore);
+        if (res.latestTs && (!latestServerTs || res.latestTs > latestServerTs)) latestServerTs = res.latestTs;
         const incoming = Array.isArray(res.items) ? res.items : [];
         loadedItems = append ? [...loadedItems, ...incoming] : incoming;
         if (!append) listEl.scrollTop = 0;
@@ -1921,27 +2464,58 @@
       }
     }
 
-    // Scope Tabs: Project Ini | Terkait Saya | Semua Project
-    const scopeBtns = [
+    // Scope Tabs (Notion underline tabs)
+    const scopeTabs = [
       ['project', 'Project Ini'],
       ['mine', 'Terkait Saya'],
       ...(multiProjects ? [['all', 'Semua Project']] : []),
     ].map(([val, lbl]) => h('button', {
       type: 'button',
-      class: scope === val ? 'on' : '',
+      class: 'inbox-tab' + (scope === val ? ' on' : ''),
+      dataset: { scope: val },
       onclick: () => {
         if (scope === val) return;
         scope = val;
-        scopeBtns.forEach((b) => b.classList.toggle('on', b.dataset.scope === scope));
+        ui.inboxScope = val;
+        scopeTabs.forEach((b) => b.classList.toggle('on', b.dataset.scope === scope));
         fetchPage(1, false);
       },
-      dataset: { scope: val },
+    }, lbl));
+
+    // Kind Filter Chips
+    const unreadChip = h('button', {
+      type: 'button',
+      class: 'inbox-chip',
+      onclick: () => {
+        onlyUnread = !onlyUnread;
+        unreadChip.classList.toggle('on', onlyUnread);
+        renderItems();
+      },
+    }, 'Belum dibaca');
+
+    const kindChips = [
+      ['all', 'Semua'],
+      ['comment', 'Komentar'],
+      ['blocker', 'Blocker'],
+      ['status', 'Status & Task'],
+      ['timeline', 'Timeline & CR'],
+    ].map(([val, lbl]) => h('button', {
+      type: 'button',
+      class: 'inbox-chip' + (kind === val ? ' on' : ''),
+      dataset: { kind: val },
+      onclick: () => {
+        if (kind === val) return;
+        kind = val;
+        kindChips.forEach((b) => b.classList.toggle('on', b.dataset.kind === kind));
+        fetchPage(1, false);
+      },
     }, lbl));
 
     let searchTimer;
     const searchIn = h('input', {
       type: 'search',
-      placeholder: 'Cari update, card, atau PIC…',
+      class: 'inbox-search',
+      placeholder: 'Cari komentar, blocker, card, atau PIC…',
       oninput: (e) => {
         query = e.target.value.trim();
         clearTimeout(searchTimer);
@@ -1949,9 +2523,10 @@
       },
     });
 
-    const toggleAlertBtn = h('button', {
+    const soundBtn = h('button', {
       type: 'button',
-      class: 'btn xs',
+      class: 'btn xs ghost',
+      title: ui.notifEnabled ? 'Suara & popup aktif (klik untuk nonaktifkan)' : 'Suara & popup nonaktif (klik untuk aktifkan)',
       onclick: async () => {
         if ('Notification' in window && Notification.permission === 'default') {
           try { await Notification.requestPermission(); } catch (_) { /* abaikan */ }
@@ -1961,23 +2536,27 @@
         }
         store.set('notifEnabled', ui.notifEnabled ? '1' : '0');
         updateNotifButton();
-        toggleAlertBtn.textContent = ui.notifEnabled ? 'Suara & Popup: Aktif' : 'Suara & Popup: Nonaktif';
+        soundBtn.textContent = ui.notifEnabled ? 'Suara: On' : 'Suara: Off';
       },
-    }, ui.notifEnabled ? 'Suara & Popup: Aktif' : 'Suara & Popup: Nonaktif');
+    }, ui.notifEnabled ? 'Suara: On' : 'Suara: Off');
 
-    dlg.replaceChildren(
-      h('div', { class: 'dlg-in wide' },
-        h('div', { class: 'notif-modal-top' },
-          h('h2', { style: { marginBottom: 0 } }, 'Notifikasi & Update'),
-          toggleAlertBtn),
-        h('div', { class: 'notif-modal-toolbar' },
-          h('div', { class: 'seg-group' }, scopeBtns),
-          searchIn),
-        listEl,
-        pagerEl,
-        h('div', { class: 'actions' },
-          h('button', { type: 'button', class: 'btn', onclick: () => dlg.close() }, 'Tutup'))));
-    dlg.showModal();
+    panel.replaceChildren(
+      h('div', { class: 'inbox-head' },
+        h('div', { class: 'inbox-head-left' },
+          h('h2', {}, 'Inbox')),
+        h('div', { class: 'inbox-head-actions' },
+          h('button', { type: 'button', class: 'btn xs ghost', title: 'Tandai semua sudah dibaca', onclick: markAllRead }, '✓ Tandai dibaca'),
+          soundBtn,
+          h('button', { type: 'button', class: 'btn xs', onclick: closeInbox }, 'Tutup'))),
+      h('div', { class: 'inbox-tabs' }, scopeTabs),
+      h('div', { class: 'inbox-filters' },
+        searchIn,
+        h('div', { class: 'inbox-chips' }, unreadChip, kindChips)),
+      listEl,
+      footEl);
+
+    panel.hidden = false;
+    bd.hidden = false;
     fetchPage(1, false);
   }
 
@@ -2325,7 +2904,7 @@
     return h('li', { class: 'scope-row' + (t.status === 'done' ? ' is-done' : '') + (bCount ? ' has-blocker' : '') },
       h('div', { class: 'scope-row-main' },
         h('div', { class: 'state-seg', role: 'group', 'aria-label': 'Status task' },
-          STATUSES.map(([stKey, stLabel]) =>
+          TIMELINE_STATUSES.map(([stKey, stLabel]) =>
             h('button', {
               type: 'button',
               class: t.status === stKey ? 'on' : '',
@@ -2396,15 +2975,31 @@
 
   function phaseCard(p) {
     const st = stats(p);
-    const items = tasksOf(p.id).sort((a, b) => {
-      const aDone = a.status === 'done' ? 1 : 0;
-      const bDone = b.status === 'done' ? 1 : 0;
-      if (aDone !== bDone) return aDone - bDone;
-      return (b.createdAt || '').localeCompare(a.createdAt || '') || (a.order - b.order);
-    });
+    const allItems = tasksOf(p.id);
+    const backlogItems = allItems.filter((t) => t.status === 'backlog');
+    const statusRank = { doing: 0, review: 1, todo: 2, done: 3 };
+    const items = allItems
+      .filter((t) => t.status !== 'backlog')
+      .sort((a, b) => {
+        const aBlk = blockersOf(a).length > 0 ? 0 : 1;
+        const bBlk = blockersOf(b).length > 0 ? 0 : 1;
+        if (aBlk !== bBlk) return aBlk - bBlk;
+        const ra = statusRank[a.status] ?? 2;
+        const rb = statusRank[b.status] ?? 2;
+        if (ra !== rb) return ra - rb;
+        return (b.createdAt || '').localeCompare(a.createdAt || '') || (a.order - b.order);
+      });
     const base = items.filter((t) => t.origin !== 'change');
     const chg = items.filter((t) => t.origin === 'change');
     const blockersCount = items.reduce((sum, t) => sum + blockersOf(t).length, 0);
+
+    const isExpanded = ui.expandedPhases.has(p.id);
+    const canTruncate = base.length > TIMELINE_SCOPE_LIMIT || chg.length > TIMELINE_CR_LIMIT;
+    const shownBase = isExpanded ? base : base.slice(0, TIMELINE_SCOPE_LIMIT);
+    const hiddenBase = Math.max(0, base.length - shownBase.length);
+    const shownChg = isExpanded ? chg : chg.slice(0, TIMELINE_CR_LIMIT);
+    const hiddenChg = Math.max(0, chg.length - shownChg.length);
+    const hiddenTotal = hiddenBase + hiddenChg;
 
     const statusSelect = h('select', {
       class: 'phase-status-sel st-' + p.status,
@@ -2413,6 +3008,11 @@
         await mutate('PATCH', `/api/phases/${p.id}`, { ...p, status: e.target.value, cascade: false });
       }),
     }, PHASE_OPTIONS.map(([v, l]) => h('option', { value: v, selected: v === p.status }, l)));
+
+    const moreParts = [];
+    if (hiddenTotal > 0) moreParts.push(`+${hiddenTotal} scope lainnya`);
+    if (backlogItems.length > 0) moreParts.push(`${backlogItems.length} ide di Backlog`);
+    const showFooterBar = hiddenTotal > 0 || backlogItems.length > 0 || (isExpanded && canTruncate);
 
     return h('article', { class: 'panel phase ' + p.status, id: 'phase-' + p.id },
       h('div', { class: 'phase-top-bar' }, h('div', { style: { width: st.pct + '%' } })),
@@ -2424,7 +3024,8 @@
           blockersCount > 0 && badge(`${blockersCount} Blocker`, 'over'),
           h('div', { class: 'phase-meta-inline' },
             h('span', {}, `${fmt(p.start)} – ${fmt(p.end)} (${days(p)}h)`),
-            h('span', {}, `· ${st.done}/${st.total} selesai (${st.pct}%)`))),
+            h('span', {}, `· ${st.done}/${st.total} selesai (${st.pct}%)`),
+            st.backlog > 0 && h('span', {}, `· ${st.backlog} Backlog`))),
         h('div', { class: 'phase-actions' },
           h('button', { class: 'btn xs ghost', onclick: () => adjustPhaseDates(p, 0, -1), title: 'Kurangi durasi 1 hari' }, '−1h'),
           h('button', { class: 'btn xs ghost', onclick: () => adjustPhaseDates(p, 0, 1), title: 'Tambah durasi 1 hari' }, '+1h'),
@@ -2438,14 +3039,33 @@
         h('button', { class: 'btn xs', onclick: () => crDialog(p.id) }, '+ Change Request')),
       h('div', { class: 'scope-section-label' },
         h('span', {}, `SCOPE (${base.length})`),
-        h('span', {}, 'Klik item untuk detail & komentar')),
-      base.length
-        ? h('ul', { class: 'scope-list' }, base.map(itemRow))
-        : h('div', { class: 'empty', style: { padding: '14px' } }, 'Belum ada item scope.'),
-      chg.length ? [
-        h('div', { class: 'scope-section-label' }, h('span', {}, `TAMBAHAN DARI CHANGE REQUEST (${chg.length})`)),
-        h('ul', { class: 'scope-list' }, chg.map(itemRow)),
+        h('span', {}, hiddenBase > 0 ? `Ringkasan ${shownBase.length} dari ${base.length} · Lengkap di Kanban` : 'Klik item untuk detail & komentar')),
+      shownBase.length
+        ? h('ul', { class: 'scope-list' }, shownBase.map(itemRow))
+        : h('div', { class: 'empty', style: { padding: '14px' } }, backlogItems.length ? 'Belum ada scope aktif (ada ide di Backlog Kanban).' : 'Belum ada item scope.'),
+      shownChg.length ? [
+        h('div', { class: 'scope-section-label' },
+          h('span', {}, `TAMBAHAN DARI CHANGE REQUEST (${chg.length})`),
+          hiddenChg > 0 && h('span', {}, `Menampilkan ${shownChg.length} dari ${chg.length}`)),
+        h('ul', { class: 'scope-list' }, shownChg.map(itemRow)),
       ] : null,
+      showFooterBar && h('div', { class: 'scope-more-bar' },
+        h('span', { class: 'scope-more-info' }, moreParts.length ? moreParts.join(' · ') : `Menampilkan semua ${base.length + chg.length} scope`),
+        h('div', { class: 'scope-more-actions' },
+          canTruncate && h('button', {
+            type: 'button',
+            class: 'btn xs ghost',
+            onclick: () => {
+              if (isExpanded) ui.expandedPhases.delete(p.id);
+              else ui.expandedPhases.add(p.id);
+              render();
+            },
+          }, isExpanded ? 'Ringkas' : 'Tampilkan semua'),
+          h('button', {
+            type: 'button',
+            class: 'btn xs',
+            onclick: () => openPhaseInKanban(p.id),
+          }, 'Lihat lengkap di Kanban →'))),
       !p.locked && addItemComposer(p));
   }
 
@@ -2525,8 +3145,10 @@
 
   function timelineView() {
     const ps = phases();
-    const totalTasks = S.tasks.length;
-    const doneTasks = S.tasks.filter((t) => t.status === 'done').length;
+    const activeTasks = S.tasks.filter((t) => t.status !== 'backlog');
+    const backlogTasks = S.tasks.length - activeTasks.length;
+    const totalTasks = activeTasks.length;
+    const doneTasks = activeTasks.filter((t) => t.status === 'done').length;
     const pct = totalTasks ? Math.round((doneTasks / totalTasks) * 100) : 0;
 
     return h('div', { class: 'wrap' },
@@ -2538,6 +3160,7 @@
             ps.length ? h('div', { class: 'chart-metrics' },
               h('span', {}, `${ps.length} Phase`),
               h('span', {}, `${doneTasks}/${totalTasks} selesai (${pct}%)`),
+              backlogTasks > 0 && h('span', {}, `${backlogTasks} ide Backlog`),
               h('span', {}, `${days({ start: ps[0].start, end: ps[ps.length - 1].end })} hari total`)) : null),
           h('div', { class: 'chart-controls' },
             h('label', { class: 'cascade-switch', title: 'Geser phase berikutnya otomatis saat jadwal berubah' },
@@ -2551,6 +3174,7 @@
               h('button', { class: ui.scaleMode === '3d' ? 'on' : '', onclick: () => setScalePreset('3d', 20) }, '2H'),
               h('button', { class: ui.scaleMode === '1w' ? 'on' : '', onclick: () => setScalePreset('1w', 10) }, '1M'),
               h('button', { class: ui.scaleMode === 'fit' ? 'on' : '', onclick: () => setScalePreset('fit') }, 'Penuh')),
+            S.trashCount > 0 && h('button', { class: 'btn small ghost', onclick: () => trashDialog(), title: 'Pulihkan task/phase yang terhapus' }, `Sampah (${S.trashCount})`),
             h('button', { class: 'btn primary small', onclick: () => phaseDialog() }, '+ Phase'))),
         ps.length ? [
           ganttChart(ps),
@@ -2639,12 +3263,17 @@
       dragging = false; dragId = null;
       if (id) moveTask(id, sid, i);
     });
-    return h('section', { class: 'col' },
+    const isBacklog = sid === 'backlog';
+    return h('section', { class: 'col' + (isBacklog ? ' col-backlog' : '') },
       h('div', { class: 'col-head' },
         statusSvg(sid),
         h('span', {}, label),
+        isBacklog && h('span', { class: 'col-tag', title: 'Tempat menampung ide & rencana fitur' }, 'Ide'),
         h('span', { class: 'count' }, ts.length),
-        h('button', { title: ph.locked ? 'Ajukan perubahan' : 'Tambah task', onclick: () => taskDialog(ph, sid) }, '+')),
+        h('button', {
+          title: isBacklog ? 'Tambah ide ke Backlog' : (ph.locked ? 'Ajukan perubahan' : 'Tambah task'),
+          onclick: () => taskDialog(ph, sid),
+        }, '+')),
       body);
   }
 
@@ -2685,6 +3314,7 @@
           type: 'search', placeholder: 'Filter task / blocker…', value: ui.q, 'aria-label': 'Filter task',
           oninput: (e) => { ui.q = e.target.value; applyFilter(); },
         }),
+        S.trashCount > 0 && h('button', { class: 'btn small ghost', onclick: () => trashDialog(), title: 'Pulihkan task/phase yang terhapus' }, `Sampah (${S.trashCount})`),
         ph.locked
           ? h('button', { class: 'btn small', onclick: () => crDialog(ph.id) }, '+ Change Request')
           : h('button', { class: 'btn primary small', onclick: () => taskDialog(ph) }, '+ Task')),
@@ -2701,6 +3331,7 @@
     updateNotifButton();
     updateLogBadge();
     if (ui.needLogin) {
+      closeInbox();
       $('#app').replaceChildren(loginView());
       renderDrawer();
       return;
@@ -2748,7 +3379,8 @@
     if (btnNotif) {
       btnNotif.addEventListener('click', () => {
         if (ui.needLogin) return;
-        notifDialog('project');
+        if (ui.inboxOpen) closeInbox();
+        else openInbox('project');
       });
     }
     const tenantSelect = $('#tenant-select');
@@ -2790,9 +3422,14 @@
     const dlg = $('#dlg');
     dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
     const backdrop = $('#drawer-backdrop');
-    if (backdrop) backdrop.addEventListener('click', () => closeTaskDrawer());
+    if (backdrop) backdrop.addEventListener('click', () => { ui.returnToInbox = false; closeTaskDrawer(); });
+    const inboxBackdrop = $('#inbox-backdrop');
+    if (inboxBackdrop) inboxBackdrop.addEventListener('click', () => closeInbox());
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && ui.drawerTaskId && !dlg.open) closeTaskDrawer();
+      if (e.key === 'Escape' && !dlg.open) {
+        if (ui.inboxOpen) closeInbox();
+        else if (ui.drawerTaskId) { ui.returnToInbox = false; closeTaskDrawer(); }
+      }
     });
     document.addEventListener('dragend', () => { dragging = false; dragId = null; clearDrop(); }, true);
 
@@ -2825,8 +3462,9 @@
       }
     });
 
-    // Polling perubahan real-time setiap 5 detik (tetap jalan saat tab minimize / drawer terbuka)
-    setInterval(async () => {
+    // Adaptive polling: 5 detik saat tab aktif, 30 detik saat tab di background (hemat CPU server 0.5 core)
+    let pollTimer = null;
+    async function pollRev() {
       if (dragging || ui.needLogin) return;
       try {
         const r = await api('GET', '/api/rev');
@@ -2840,7 +3478,7 @@
           if (newLogs.length > 0) {
             ui.unreadLogs += newLogs.length;
             updateLogBadge();
-            showNotifBanner(newLogs[0], newLogs.length);
+            showNotifBanner(r.latestLog || newLogs[0], newLogs.length);
           }
 
           const a = document.activeElement;
@@ -2850,12 +3488,28 @@
           }
         }
       } catch (_) { /* abaikan */ }
-    }, 5000);
+    }
+    function schedulePoll() {
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(async () => {
+        await pollRev();
+        schedulePoll();
+      }, document.hidden ? 30000 : 5000);
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        pollRev().finally(schedulePoll);
+      } else {
+        schedulePoll();
+      }
+    });
+    schedulePoll();
 
     api('GET', '/api/state').then((d) => {
       S = d;
       syncTenantFromState(S);
       if (S.log && S.log[0]) ui.lastSeenLogTs = S.log[0].ts;
+      syncUnreadFromLogs(S.log || []);
       applyRouteCardIfNeeded();
       render();
     }).catch((e) => {

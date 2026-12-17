@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
+const { AsyncLocalStorage } = require('async_hooks');
 
 // Muat file .env lokal secara otomatis jika ada (tanpa dependency dotenv)
 const ENV_FILE = path.join(__dirname, '.env');
@@ -30,6 +31,10 @@ const DB_FILE = path.join(DATA_DIR, 'db.json');
 const MULTI_FILE = path.join(DATA_DIR, 'multi_db.json');
 const MAX_BODY = 5 * 1024 * 1024;
 const LOG_LIMIT = 2000;
+const TRASH_LIMIT = 100;
+const TRASH_TTL_MS = 30 * 86400000;
+const LOGIN_RATE_LIMIT = parseInt(process.env.LOGIN_RATE_LIMIT, 10) || 15;
+const MCP_RATE_LIMIT = parseInt(process.env.MCP_RATE_LIMIT, 10) || 120;
 const DAY = 86400000;
 
 let Pool = null;
@@ -66,7 +71,7 @@ const SECRET_SEED = [
 ].join('::');
 const TOKEN_SECRET = crypto.createHash('sha256').update(SECRET_SEED).digest();
 
-const TASK_STATUS = ['todo', 'doing', 'review', 'done'];
+const TASK_STATUS = ['backlog', 'todo', 'doing', 'review', 'done'];
 const PRIORITY = ['low', 'medium', 'high'];
 const PHASE_STATUS = ['planned', 'active', 'done'];
 
@@ -88,12 +93,63 @@ const diffDays = (a, b) => Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse
 const todayStr = () => new Date().toISOString().slice(0, 10);
 
 /* ---------- database ---------- */
+const TEAMS_EVENTS = ['blocker', 'comment', 'cr', 'status', 'task', 'phase'];
+const DEFAULT_TEAMS_EVENTS = ['blocker', 'comment', 'cr', 'status'];
+
+function isPrivateOrLocalHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h === '::1' || h === '0.0.0.0' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
+  const m172 = h.match(/^172\.(\d+)\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  return false;
+}
+
+function validateTeamsWebhookUrl(rawUrl) {
+  const s = str(rawUrl, 2000);
+  if (!s) return '';
+  let u;
+  try { u = new URL(s); } catch (_) { throw bad('URL Teams Webhook tidak valid'); }
+  const allowLocalTest = process.env.ALLOW_HTTP_WEBHOOK_TEST === '1' && u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost');
+  if (!allowLocalTest) {
+    if (u.protocol !== 'https:') throw bad('URL Teams Webhook wajib menggunakan https://');
+    if (isPrivateOrLocalHost(u.hostname)) throw bad('URL Teams Webhook tidak boleh mengarah ke alamat lokal/internal');
+  }
+  return u.toString();
+}
+
+function normalizeTeamsWebhook(raw, strict = false) {
+  if (!raw || typeof raw !== 'object') {
+    return { url: '', enabled: false, events: [...DEFAULT_TEAMS_EVENTS], publicUrl: '' };
+  }
+  let url = '';
+  if (strict) {
+    url = validateTeamsWebhookUrl(raw.url || '');
+  } else {
+    try { url = validateTeamsWebhookUrl(raw.url || ''); } catch (_) { url = ''; }
+  }
+  const events = Array.isArray(raw.events)
+    ? Array.from(new Set(raw.events.filter((e) => TEAMS_EVENTS.includes(e))))
+    : [...DEFAULT_TEAMS_EVENTS];
+  let publicUrl = str(raw.publicUrl, 300).replace(/\/+$/, '');
+  if (publicUrl && !/^https?:\/\//i.test(publicUrl)) publicUrl = '';
+  return {
+    url,
+    enabled: Boolean(raw.enabled && url),
+    events,
+    publicUrl,
+  };
+}
+
 function seed() {
   const t = todayStr();
   return {
     rev: 1,
+    projectDesc: '',
+    projectLinks: [],
+    teamsWebhook: normalizeTeamsWebhook(null),
     phases: [{ id: uid(), name: 'Phase 1', goal: '', start: t, end: addDays(t, 13), status: 'active', locked: false, approvedAt: null, baselineCount: 0 }],
-    tasks: [], changes: [], log: [],
+    tasks: [], changes: [], log: [], trash: [],
   };
 }
 
@@ -129,6 +185,8 @@ function normalize(d) {
         user: str(c.user || c.role, 60) || 'user',
         text: str(c.text, 1000),
         ts: typeof c.ts === 'string' ? c.ts : now(),
+        via: c.via === 'mcp' ? 'mcp' : '',
+        agent: str(c.agent, 60),
       }));
     const rawBlockers = Array.isArray(t.blockers)
       ? t.blockers
@@ -141,6 +199,8 @@ function normalize(d) {
         text: str(b.text, 500),
         by: str(b.by, 60) || 'tim',
         ts: typeof b.ts === 'string' ? b.ts : now(),
+        via: b.via === 'mcp' ? 'mcp' : '',
+        agent: str(b.agent, 60),
       }));
     let assignees = [];
     if (Array.isArray(t.assignees)) {
@@ -159,6 +219,12 @@ function normalize(d) {
       due: isDate(t.due) ? t.due : '',
       origin: t.origin === 'change' ? 'change' : 'baseline', crId: t.crId || null,
       createdAt: t.createdAt || now(), updatedAt: t.updatedAt || now(),
+      createdBy: str(t.createdBy, 60),
+      createdVia: t.createdVia === 'mcp' ? 'mcp' : '',
+      createdAgent: str(t.createdAgent, 60),
+      updatedBy: str(t.updatedBy, 60),
+      updatedVia: t.updatedVia === 'mcp' ? 'mcp' : '',
+      updatedAgent: str(t.updatedAgent, 60),
       order: Number.isFinite(t.order) ? t.order : i,
     };
   });
@@ -181,6 +247,8 @@ function normalize(d) {
       ts: l.ts,
       text: l.text,
       by: typeof l.by === 'string' ? l.by : '',
+      via: l.via === 'mcp' ? 'mcp' : '',
+      agent: str(l.agent, 60),
       taskId: typeof l.taskId === 'string' ? l.taskId : null,
       assignees: Array.isArray(l.assignees) ? l.assignees.map((x) => str(x, 60)).filter(Boolean) : [],
     }));
@@ -192,11 +260,57 @@ function normalize(d) {
         url: str(l.url, 1000),
       }))
     : [];
-  return { rev: Number.isInteger(d.rev) ? d.rev : 1, projectDesc, projectLinks, phases, tasks, changes, log };
+  const trashCutoff = Date.now() - TRASH_TTL_MS;
+  const trash = Array.isArray(d.trash)
+    ? d.trash
+        .filter((x) => x && (x.type === 'task' || x.type === 'phase') && x.item && (!x.deletedAt || Date.parse(x.deletedAt) >= trashCutoff))
+        .slice(0, TRASH_LIMIT)
+        .map((x) => ({
+          id: String(x.id || uid()),
+          type: x.type,
+          deletedAt: typeof x.deletedAt === 'string' ? x.deletedAt : now(),
+          deletedBy: str(x.deletedBy, 60),
+          deletedVia: x.deletedVia === 'mcp' ? 'mcp' : '',
+          deletedAgent: str(x.deletedAgent, 60),
+          phaseName: str(x.phaseName, 80),
+          item: x.item,
+          tasks: x.type === 'phase' && Array.isArray(x.tasks) ? x.tasks : undefined,
+        }))
+    : [];
+  const teamsWebhook = normalizeTeamsWebhook(d.teamsWebhook, false);
+  return { rev: Number.isInteger(d.rev) ? d.rev : 1, projectDesc, projectLinks, teamsWebhook, phases, tasks, changes, log, trash };
 }
 
-const RESERVED_SLUGS = new Set(['api', 'card', 'kanban', 'timeline', 'healthz', 'login', 'logout', 'admin']);
+const RESERVED_SLUGS = new Set(['api', 'mcp', 'card', 'kanban', 'timeline', 'healthz', 'login', 'logout', 'admin']);
+const MCP_KEY_LIMIT = 10;
 const slugify = (s) => String(s || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+
+function normalizeMcpKeys(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((k) => k && typeof k.hash === 'string' && k.hash.length >= 32)
+    .slice(0, MCP_KEY_LIMIT)
+    .map((k) => ({
+      id: String(k.id || uid()),
+      label: str(k.label, 60) || 'AI Agent',
+      prefix: str(k.prefix, 24) || 'pb_live_…',
+      hash: String(k.hash),
+      createdAt: typeof k.createdAt === 'string' ? k.createdAt : now(),
+      lastUsedAt: typeof k.lastUsedAt === 'string' ? k.lastUsedAt : null,
+      lastAgent: str(k.lastAgent, 60),
+    }));
+}
+
+function publicMcpKey(k) {
+  return {
+    id: k.id,
+    label: k.label,
+    prefix: k.prefix,
+    createdAt: k.createdAt,
+    lastUsedAt: k.lastUsedAt || null,
+    lastAgent: k.lastAgent || '',
+  };
+}
 
 function loadSingleLegacyBoard() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -213,6 +327,36 @@ function loadSingleLegacyBoard() {
   }
 }
 
+const safeEq = (a, b) => crypto.timingSafeEqual(
+  crypto.createHash('sha256').update(String(a)).digest(),
+  crypto.createHash('sha256').update(String(b)).digest(),
+);
+
+const SCRYPT_PREFIX = 'scrypt$';
+function isHashedPassword(p) {
+  return typeof p === 'string' && p.startsWith(SCRYPT_PREFIX) && p.split('$').length === 3;
+}
+function hashPassword(plain) {
+  if (!plain) return '';
+  if (isHashedPassword(plain)) return plain;
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(plain), salt, 32).toString('hex');
+  return `${SCRYPT_PREFIX}${salt}$${derived}`;
+}
+function verifyPassword(stored, candidate) {
+  if (!stored) return !isAuthRequired();
+  if (typeof candidate !== 'string') return false;
+  if (isHashedPassword(stored)) {
+    const [, salt, expectedHex] = stored.split('$');
+    if (!salt || !expectedHex) return false;
+    const derivedHex = crypto.scryptSync(candidate, salt, 32).toString('hex');
+    return safeEq(derivedHex, expectedHex);
+  }
+  return safeEq(stored, candidate);
+}
+
+let passwordsMigrated = false;
+
 function buildInitialStore() {
   const defaultBoard = loadSingleLegacyBoard();
   const tenants = {
@@ -226,19 +370,16 @@ function buildInitialStore() {
   const users = {};
   const initialSeeds = new Map([
     [SUPER_ADMIN_USER, SUPER_ADMIN_PASSWORD],
-    ['meisy', 'meisy123'],
-    ['aceng', 'aceng123'],
-    ['zudev', 'zudev123'],
-    ['ocam', 'ocam123'],
     ...USERS.entries(),
   ]);
   for (const [u, p] of initialSeeds.entries()) {
     const isSuper = u === SUPER_ADMIN_USER || u === 'admin';
     users[u] = {
       username: u,
-      password: p,
+      password: hashPassword(p),
       role: isSuper ? 'superadmin' : 'user',
       tenants: ['main'],
+      mcpKeys: [],
     };
   }
   return { authEnabled: true, users, tenants };
@@ -271,9 +412,11 @@ function normalizeStore(raw) {
       const uname = str(u && (u.username || k), 60).toLowerCase();
       if (!uname) continue;
       const isSuper = uname === SUPER_ADMIN_USER || uname === 'admin' || (u && u.role === 'superadmin');
-      const pass = typeof (u && u.password) === 'string' && u.password
+      const rawPass = typeof (u && u.password) === 'string' && u.password
         ? u.password
         : (isSuper ? SUPER_ADMIN_PASSWORD : '');
+      if (rawPass && !isHashedPassword(rawPass)) passwordsMigrated = true;
+      const pass = rawPass ? hashPassword(rawPass) : '';
       const userTenants = Array.isArray(u && u.tenants)
         ? u.tenants.filter((s) => tenants[s])
         : [allSlugs[0]];
@@ -282,18 +425,26 @@ function normalizeStore(raw) {
         password: pass,
         role: isSuper ? 'superadmin' : 'user',
         tenants: isSuper ? allSlugs : userTenants,
+        mcpKeys: normalizeMcpKeys(u && u.mcpKeys),
       };
     }
   } else {
     Object.assign(users, base.users);
   }
 
-  // Pastikan akun Super Admin utama dari env selalu mengikuti env dan tidak bisa diubah dari DB
+  // Pastikan akun Super Admin utama dari env selalu mengikuti env dan tidak bisa diubah dari DB (kecuali MCP keys tetap dipertahankan)
+  const existingSuper = raw && raw.users && raw.users[SUPER_ADMIN_USER];
+  const superMcpKeys = normalizeMcpKeys(existingSuper && existingSuper.mcpKeys);
+  const existingSuperPass = existingSuper && typeof existingSuper.password === 'string' ? existingSuper.password : '';
+  const superPass = (isHashedPassword(existingSuperPass) && verifyPassword(existingSuperPass, SUPER_ADMIN_PASSWORD))
+    ? existingSuperPass
+    : hashPassword(SUPER_ADMIN_PASSWORD);
   users[SUPER_ADMIN_USER] = {
     username: SUPER_ADMIN_USER,
-    password: SUPER_ADMIN_PASSWORD,
+    password: superPass,
     role: 'superadmin',
     tenants: allSlugs,
+    mcpKeys: superMcpKeys,
   };
   return { authEnabled: true, users, tenants };
 }
@@ -311,9 +462,46 @@ function loadLocalStore() {
 }
 
 let store = loadLocalStore();
-let activeTenantSlug = Object.keys(store.tenants)[0] || 'main';
-let db = store.tenants[activeTenantSlug].board;
 let lastBackup = 0;
+
+/* ---------- Per-Request Tenant Context & Write Lock (Concurrency Safe) ---------- */
+const reqCtx = new AsyncLocalStorage();
+const tenantLocks = new Map();
+
+function getCtx() {
+  const c = reqCtx.getStore();
+  if (c) return c;
+  const fallbackSlug = Object.keys(store.tenants)[0] || 'main';
+  return {
+    tenantSlug: fallbackSlug,
+    board: store.tenants[fallbackSlug] ? store.tenants[fallbackSlug].board : null,
+    user: 'admin',
+    via: 'web',
+    agent: '',
+  };
+}
+const getTenantSlug = () => getCtx().tenantSlug;
+const getBoard = () => {
+  const c = getCtx();
+  const t = c.tenantSlug && store.tenants[c.tenantSlug];
+  return t ? t.board : c.board;
+};
+
+async function withTenantLock(slug, fn) {
+  const key = slug || '__global__';
+  const prev = tenantLocks.get(key) || Promise.resolve();
+  let release;
+  const next = new Promise((r) => { release = r; });
+  const tail = prev.then(() => next);
+  tenantLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (tenantLocks.get(key) === tail) tenantLocks.delete(key);
+  }
+}
 
 /* ---------- PostgreSQL Connection (Sakala DB support) ---------- */
 let pgPool = null;
@@ -415,10 +603,13 @@ async function initPostgres() {
       }
       const rawUsers = (uRes.rows[0] && uRes.rows[0].value) ? uRes.rows[0].value : {};
       store = normalizeStore({ tenants: rawTenants, users: rawUsers });
-      activeTenantSlug = Object.keys(store.tenants)[0] || 'main';
-      db = store.tenants[activeTenantSlug].board;
+      rebuildMcpKeyIndex();
       pgReady = true;
-      saveLocalStoreSync();
+      if (passwordsMigrated) {
+        passwordsMigrated = false;
+        await syncUsersToPostgres();
+      }
+      scheduleLocalSnapshot(true);
       console.log(`[PostgreSQL] Terhubung & memuat ${Object.keys(store.tenants).length} project serta ${Object.keys(store.users).length} user.`);
     } else {
       pgReady = true;
@@ -478,57 +669,322 @@ async function syncAllToPostgres() {
   }
 }
 
+let localWriteChain = Promise.resolve();
+let localSnapshotTimer = null;
+
 function backupNow() {
-  if (fs.existsSync(MULTI_FILE)) { fs.copyFileSync(MULTI_FILE, MULTI_FILE + '.bak'); lastBackup = Date.now(); }
-}
-
-function saveLocalStoreSync() {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = MULTI_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(store, null, 1));
-    if (Date.now() - lastBackup > 3600e3) backupNow();
-    fs.renameSync(tmp, MULTI_FILE);
-  } catch (e) {
-    console.error('[!] Gagal menyimpan file lokal:', e.message);
-  }
+    if (fs.existsSync(MULTI_FILE)) { fs.copyFileSync(MULTI_FILE, MULTI_FILE + '.bak'); lastBackup = Date.now(); }
+  } catch (_) { /* abaikan */ }
 }
 
-async function save(tenantSlug = activeTenantSlug) {
+function saveLocalStoreAsync() {
+  localWriteChain = localWriteChain.then(async () => {
+    try {
+      await fs.promises.mkdir(DATA_DIR, { recursive: true });
+      const tmp = MULTI_FILE + '.tmp';
+      await fs.promises.writeFile(tmp, JSON.stringify(store));
+      if (Date.now() - lastBackup > 3600e3) {
+        try {
+          await fs.promises.copyFile(MULTI_FILE, MULTI_FILE + '.bak');
+          lastBackup = Date.now();
+        } catch (_) { /* file belum ada */ }
+      }
+      await fs.promises.rename(tmp, MULTI_FILE);
+    } catch (e) {
+      console.error('[!] Gagal menyimpan file lokal:', e.message);
+    }
+  });
+  return localWriteChain;
+}
+
+function scheduleLocalSnapshot(immediate = false) {
+  if (immediate) {
+    if (localSnapshotTimer) { clearTimeout(localSnapshotTimer); localSnapshotTimer = null; }
+    return saveLocalStoreAsync();
+  }
+  if (localSnapshotTimer) return;
+  localSnapshotTimer = setTimeout(() => {
+    localSnapshotTimer = null;
+    saveLocalStoreAsync();
+  }, 30000);
+  if (localSnapshotTimer.unref) localSnapshotTimer.unref();
+}
+
+async function save(tenantSlug = getTenantSlug()) {
   const t = store.tenants[tenantSlug];
   if (t) {
     t.board.rev++;
   }
-  saveLocalStoreSync();
-  await syncTenantToPostgres(tenantSlug);
+  if (pgReady && pgPool) {
+    await syncTenantToPostgres(tenantSlug);
+    scheduleLocalSnapshot(false);
+  } else {
+    await saveLocalStoreAsync();
+  }
 }
 
 async function saveMetaAndTenant(tenantSlug = null) {
-  saveLocalStoreSync();
-  await syncUsersToPostgres();
-  if (tenantSlug) await syncTenantToPostgres(tenantSlug);
+  if (pgReady && pgPool) {
+    await syncUsersToPostgres();
+    if (tenantSlug) await syncTenantToPostgres(tenantSlug);
+    scheduleLocalSnapshot(false);
+  } else {
+    await saveLocalStoreAsync();
+  }
+}
+
+function pushToTrash(board, entry) {
+  if (!board) return;
+  board.trash = Array.isArray(board.trash) ? board.trash : [];
+  const ctx = getCtx();
+  const cutoff = Date.now() - TRASH_TTL_MS;
+  board.trash.unshift({
+    id: uid(),
+    deletedAt: now(),
+    deletedBy: ctx.user || '',
+    deletedVia: ctx.via === 'mcp' ? 'mcp' : '',
+    deletedAgent: ctx.via === 'mcp' ? str(ctx.agent, 60) : '',
+    ...entry,
+  });
+  board.trash = board.trash
+    .filter((x) => !x.deletedAt || Date.parse(x.deletedAt) >= cutoff)
+    .slice(0, TRASH_LIMIT);
+}
+
+function restoreTrashItem(trashId, user) {
+  const board = getBoard();
+  board.trash = Array.isArray(board.trash) ? board.trash : [];
+  const idx = board.trash.findIndex((x) => x.id === trashId);
+  if (idx < 0) throw notFound('Item di Sampah tidak ditemukan atau sudah kedaluwarsa');
+  const entry = board.trash[idx];
+
+  if (entry.type === 'task') {
+    const t = { ...entry.item };
+    let targetPhase = findPhase(t.phaseId);
+    if (!targetPhase) {
+      targetPhase = sortedPhases()[0] || null;
+      if (!targetPhase) throw bad('Buat minimal 1 phase terlebih dahulu sebelum memulihkan task ini');
+      t.phaseId = targetPhase.id;
+    }
+    if (board.tasks.some((x) => x.id === t.id)) t.id = uid();
+    stampTaskTouch(t, false);
+    board.tasks.push(t);
+    board.trash.splice(idx, 1);
+    addLog(`Item "${t.title}" dipulihkan dari Sampah ke ${targetPhase.name}`, user, t.id);
+    return { restoredType: 'task', task: t, phase: targetPhase };
+  }
+
+  if (entry.type === 'phase') {
+    const p = { ...entry.item };
+    if (board.phases.some((x) => x.id === p.id)) p.id = uid();
+    board.phases.push(p);
+    const restoredTasks = [];
+    for (const rawT of (entry.tasks || [])) {
+      const t = { ...rawT, phaseId: p.id };
+      if (board.tasks.some((x) => x.id === t.id)) t.id = uid();
+      board.tasks.push(t);
+      restoredTasks.push(t);
+    }
+    board.trash.splice(idx, 1);
+    addLog(`Phase "${p.name}" dipulihkan dari Sampah${restoredTasks.length ? ` (beserta ${restoredTasks.length} item)` : ''}`, user);
+    return { restoredType: 'phase', phase: p, restoredTasksCount: restoredTasks.length };
+  }
+
+  throw bad('Tipe item Sampah tidak dikenali');
+}
+
+function buildTeamsAdaptiveCard({ tenant, logEntry, parsed, task, phaseName, baseUrl, isTest = false }) {
+  const kindMeta = {
+    blocker: { icon: '🔴', label: 'Blocker', color: 'Attention', boxStyle: 'attention' },
+    comment: { icon: '💬', label: 'Komentar', color: 'Accent', boxStyle: 'emphasis' },
+    cr: { icon: '🟠', label: 'Change Request', color: 'Warning', boxStyle: 'warning' },
+    status: { icon: '🔄', label: 'Status Update', color: 'Good', boxStyle: 'emphasis' },
+    task: { icon: '📋', label: 'Task', color: 'Default', boxStyle: 'emphasis' },
+    phase: { icon: '📅', label: 'Timeline', color: 'Accent', boxStyle: 'emphasis' },
+    system: { icon: 'ℹ️', label: 'Notifikasi', color: 'Default', boxStyle: 'emphasis' },
+  };
+  const km = isTest
+    ? { icon: '✅', label: 'Tes Koneksi Teams', color: 'Good', boxStyle: 'good' }
+    : (kindMeta[parsed.kind] || kindMeta.system);
+  const resolvedBlocker = parsed.kind === 'blocker' && parsed.action && parsed.action.includes('menyelesaikan');
+  const headerColor = resolvedBlocker ? 'Good' : km.color;
+  const headerIcon = resolvedBlocker ? '✅' : km.icon;
+
+  const actor = parsed.actor || logEntry.by || 'Tim';
+  const viaTag = logEntry.via === 'mcp' ? ` · via MCP${logEntry.agent ? ` (${logEntry.agent})` : ''}` : '';
+  const targetTitle = parsed.target || (task && task.title) || tenant.name;
+  const subtitle = isTest
+    ? `${actor} menguji integrasi notifikasi Microsoft Teams`
+    : `${actor} ${parsed.action || 'memperbarui'}${viaTag}`;
+
+  const body = [
+    {
+      type: 'TextBlock',
+      text: `${headerIcon} ${km.label} · ${tenant.name}`,
+      weight: 'Bolder',
+      size: 'Small',
+      color: headerColor,
+      wrap: true,
+    },
+    {
+      type: 'TextBlock',
+      text: targetTitle,
+      weight: 'Bolder',
+      size: 'Medium',
+      spacing: 'Small',
+      wrap: true,
+    },
+    {
+      type: 'TextBlock',
+      text: subtitle,
+      isSubtle: true,
+      size: 'Small',
+      spacing: 'None',
+      wrap: true,
+    },
+  ];
+
+  const detailText = isTest
+    ? 'Notifikasi Project Board berhasil terhubung ke grup Microsoft Teams ini.'
+    : (parsed.detail || '');
+  if (detailText) {
+    body.push({
+      type: 'Container',
+      style: resolvedBlocker ? 'good' : km.boxStyle,
+      spacing: 'Small',
+      items: [
+        {
+          type: 'TextBlock',
+          text: parsed.kind === 'status' && parsed.toStatus
+            ? `Status baru: **${STATUS_NAME_ID[parsed.toStatus] || parsed.detail}**`
+            : detailText,
+          wrap: true,
+        },
+      ],
+    });
+  }
+
+  const facts = [];
+  if (phaseName) facts.push({ title: 'Phase', value: phaseName });
+  if (task && task.status && parsed.kind !== 'status') {
+    facts.push({ title: 'Status', value: STATUS_NAME_ID[task.status] || task.status });
+  }
+  const pics = (task && Array.isArray(task.assignees) && task.assignees.length)
+    ? task.assignees
+    : (Array.isArray(logEntry.assignees) ? logEntry.assignees : []);
+  if (pics.length) facts.push({ title: 'PIC', value: pics.join(', ') });
+  if (task && task.due) facts.push({ title: 'Deadline', value: task.due });
+  if (facts.length) {
+    body.push({ type: 'FactSet', spacing: 'Small', facts });
+  }
+
+  const cleanBase = str(baseUrl || process.env.PUBLIC_URL || '', 300).replace(/\/+$/, '');
+  const actions = [];
+  if (cleanBase && /^https?:\/\//i.test(cleanBase)) {
+    const linkUrl = (task && task.id)
+      ? `${cleanBase}/${tenant.slug}/card/${task.id}`
+      : `${cleanBase}/${tenant.slug}/kanban`;
+    actions.push({
+      type: 'Action.OpenUrl',
+      title: (task && task.id) ? `Buka Card #${task.id} ↗` : 'Buka Project Board ↗',
+      url: linkUrl,
+    });
+  }
+
+  return {
+    type: 'message',
+    attachments: [
+      {
+        contentType: 'application/vnd.microsoft.card.adaptive',
+        contentUrl: null,
+        content: {
+          $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
+          type: 'AdaptiveCard',
+          version: '1.4',
+          body,
+          ...(actions.length ? { actions } : {}),
+        },
+      },
+    ],
+  };
+}
+
+async function postToTeamsWebhook(url, payload) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  if (timer.unref) timer.unref();
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status}${errTxt ? `: ${errTxt.slice(0, 140)}` : ''}`);
+    }
+    return { ok: true, status: res.status };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function dispatchTeamsNotification(tenantSlug, logEntry, task) {
+  const tenant = store.tenants[tenantSlug];
+  if (!tenant || !tenant.board) return;
+  const cfg = tenant.board.teamsWebhook;
+  if (!cfg || !cfg.enabled || !cfg.url) return;
+  const parsed = parseLogEntry(logEntry, task);
+  const allowedEvents = Array.isArray(cfg.events) ? cfg.events : DEFAULT_TEAMS_EVENTS;
+  if (!allowedEvents.includes(parsed.kind)) return;
+
+  const phase = task && Array.isArray(tenant.board.phases)
+    ? tenant.board.phases.find((p) => p.id === task.phaseId)
+    : null;
+  const payload = buildTeamsAdaptiveCard({
+    tenant,
+    logEntry,
+    parsed,
+    task,
+    phaseName: phase ? phase.name : '',
+    baseUrl: cfg.publicUrl || '',
+    isTest: false,
+  });
+
+  setImmediate(() => {
+    postToTeamsWebhook(cfg.url, payload).catch((err) => {
+      console.error(`[Teams Webhook] Gagal kirim notif untuk project "${tenantSlug}":`, err.message);
+    });
+  });
 }
 
 function addLog(text, user, taskId = null) {
-  const suffix = user ? ` (oleh ${user})` : '';
-  const task = taskId && db && Array.isArray(db.tasks) ? db.tasks.find((x) => x.id === taskId) : null;
+  const ctx = getCtx();
+  const board = getBoard();
+  const actor = user || ctx.user || '';
+  const via = ctx.via === 'mcp' ? 'mcp' : '';
+  const agent = via ? str(ctx.agent, 60) : '';
+  const viaPart = via ? ` · via MCP${agent ? ' (' + agent + ')' : ''}` : '';
+  const suffix = actor ? ` (oleh ${actor}${viaPart})` : (via ? ` (via MCP${agent ? ': ' + agent : ''})` : '');
+  const task = taskId && board && Array.isArray(board.tasks) ? board.tasks.find((x) => x.id === taskId) : null;
   const assignees = task && Array.isArray(task.assignees) ? [...task.assignees] : [];
-  db.log.unshift({
+  const entry = {
     ts: now(),
     text: text + suffix,
-    by: user || '',
+    by: actor,
+    via,
+    agent,
     taskId: taskId || null,
     assignees,
-  });
-  if (db.log.length > LOG_LIMIT) db.log.length = LOG_LIMIT;
+  };
+  board.log.unshift(entry);
+  if (board.log.length > LOG_LIMIT) board.log.length = LOG_LIMIT;
+  dispatchTeamsNotification(ctx.tenantSlug, entry, task);
 }
 
 /* ---------- auth, role & tenant access helper ---------- */
-const safeEq = (a, b) => crypto.timingSafeEqual(
-  crypto.createHash('sha256').update(String(a)).digest(),
-  crypto.createHash('sha256').update(String(b)).digest(),
-);
-
 const isAuthRequired = () => Boolean(store.authEnabled || AUTH_REQUIRED || Object.values(store.users).some((u) => Boolean(u.password)));
 const isSuperAdmin = (username) => Boolean(username === 'admin' || (store.users[username] && store.users[username].role === 'superadmin'));
 
@@ -591,19 +1047,98 @@ function checkCredentials(username, password) {
   for (const u of Object.values(store.users)) {
     if (safeEq(u.username, username)) {
       if (!u.password && !isAuthRequired()) return u.username;
-      if (u.password && safeEq(u.password, password)) return u.username;
+      if (u.password && verifyPassword(u.password, password)) return u.username;
     }
   }
   return null;
 }
 
-function getAuthUser(req) {
+const hashToken = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
+const mcpKeyTouchTs = new Map();
+const mcpKeyIndex = new Map();
+
+function rebuildMcpKeyIndex() {
+  mcpKeyIndex.clear();
+  for (const u of Object.values(store.users)) {
+    const keys = Array.isArray(u.mcpKeys) ? u.mcpKeys : [];
+    for (const k of keys) {
+      if (k && k.hash) mcpKeyIndex.set(k.hash, { user: u.username, key: k });
+    }
+  }
+}
+rebuildMcpKeyIndex();
+
+function findUserByMcpKey(rawToken) {
+  if (!rawToken || typeof rawToken !== 'string') return null;
+  const token = rawToken.trim();
+  if (!token) return null;
+  const hashed = hashToken(token);
+  const hit = mcpKeyIndex.get(hashed);
+  if (!hit || !safeEq(hit.key.hash, hashed)) return null;
+  return hit;
+}
+
+/* ---------- Lightweight In-Memory Rate Limiter ---------- */
+const rateBuckets = new Map();
+function clientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
+  return (req.socket && req.socket.remoteAddress) || 'unknown';
+}
+function checkRateLimit(bucket, key, limit, windowMs = 60000) {
+  const nowMs = Date.now();
+  const fullKey = `${bucket}:${key}`;
+  if (rateBuckets.size > 500) {
+    for (const [k, v] of rateBuckets.entries()) {
+      if (v.resetAt <= nowMs) rateBuckets.delete(k);
+    }
+  }
+  let rec = rateBuckets.get(fullKey);
+  if (!rec || rec.resetAt <= nowMs) {
+    rec = { count: 0, resetAt: nowMs + windowMs };
+    rateBuckets.set(fullKey, rec);
+  }
+  rec.count++;
+  const allowed = rec.count <= limit;
+  const retryAfterSec = Math.max(1, Math.ceil((rec.resetAt - nowMs) / 1000));
+  return { allowed, remaining: Math.max(0, limit - rec.count), retryAfterSec };
+}
+
+function isHttpsReq(req) {
+  if (req.socket && req.socket.encrypted) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
+}
+
+function touchMcpKeyUsage(keyObj, agentName = '') {
+  if (!keyObj) return;
+  const tsNow = Date.now();
+  keyObj.lastUsedAt = now();
+  if (agentName) keyObj.lastAgent = str(agentName, 60);
+  const lastSaved = mcpKeyTouchTs.get(keyObj.id) || 0;
+  if (tsNow - lastSaved > 60000) {
+    mcpKeyTouchTs.set(keyObj.id, tsNow);
+    saveMetaAndTenant(null).catch(() => {});
+  }
+}
+
+function getAuthInfo(req) {
   const cookies = parseCookies(req);
   if (cookies.pb_session) {
     const u = verifyToken(cookies.pb_session);
-    if (u) return u;
+    if (u) return { user: u, authType: 'cookie', key: null };
   }
   const h = req.headers.authorization || '';
+  if (/^Bearer\s+/i.test(h)) {
+    const rawTok = h.replace(/^Bearer\s+/i, '').trim();
+    const matchedKey = findUserByMcpKey(rawTok);
+    if (matchedKey) return { user: matchedKey.user, authType: 'mcp-key', key: matchedKey.key };
+  }
+  const apiKeyHeader = req.headers['x-api-key'];
+  if (typeof apiKeyHeader === 'string' && apiKeyHeader.trim()) {
+    const matchedKey = findUserByMcpKey(apiKeyHeader.trim());
+    if (matchedKey) return { user: matchedKey.user, authType: 'mcp-key', key: matchedKey.key };
+  }
   if (h.startsWith('Basic ')) {
     const raw = Buffer.from(h.slice(6), 'base64').toString('utf8');
     const i = raw.indexOf(':');
@@ -612,24 +1147,24 @@ function getAuthUser(req) {
       const p = raw.slice(i + 1);
       if (isAuthRequired()) {
         const matched = checkCredentials(u, p);
-        if (matched) return matched;
+        if (matched) return { user: matched, authType: 'basic', key: null };
       } else if (u.trim()) {
-        return str(u, 60);
+        return { user: str(u, 60), authType: 'basic', key: null };
       }
     }
   }
   if (!isAuthRequired()) {
-    return 'admin';
+    return { user: 'admin', authType: 'none', key: null };
   }
   return null;
 }
 
 /* ---------- domain helpers ---------- */
-const findPhase = (id) => db.phases.find((p) => p.id === id);
+const findPhase = (id) => getBoard().phases.find((p) => p.id === id);
 const mustPhase = (id) => findPhase(id) || (() => { throw notFound('Phase tidak ditemukan'); })();
-const mustTask = (id) => db.tasks.find((t) => t.id === id) || (() => { throw notFound('Task tidak ditemukan'); })();
-const mustChange = (id) => db.changes.find((c) => c.id === id) || (() => { throw notFound('Change request tidak ditemukan'); })();
-const sortedPhases = () => [...db.phases].sort((a, b) => a.start.localeCompare(b.start) || a.id.localeCompare(b.id));
+const mustTask = (id) => getBoard().tasks.find((t) => t.id === id) || (() => { throw notFound('Task tidak ditemukan'); })();
+const mustChange = (id) => getBoard().changes.find((c) => c.id === id) || (() => { throw notFound('Change request tidak ditemukan'); })();
+const sortedPhases = () => [...getBoard().phases].sort((a, b) => a.start.localeCompare(b.start) || a.id.localeCompare(b.id));
 
 function nextPhaseOf(id) {
   const s = sortedPhases();
@@ -644,15 +1179,32 @@ function shiftLater(p, n) {
   for (const q of s.slice(i + 1)) { q.start = addDays(q.start, n); q.end = addDays(q.end, n); }
 }
 
+function stampTaskTouch(t, isCreate = false) {
+  const ctx = getCtx();
+  const actor = ctx.user || '';
+  const via = ctx.via === 'mcp' ? 'mcp' : '';
+  const agent = via ? str(ctx.agent, 60) : '';
+  if (isCreate) {
+    t.createdBy = actor;
+    t.createdVia = via;
+    t.createdAgent = agent;
+  }
+  t.updatedBy = actor;
+  t.updatedVia = via;
+  t.updatedAgent = agent;
+  t.updatedAt = now();
+}
+
 function moveTask(t, status, index) {
-  const col = db.tasks
+  const board = getBoard();
+  const col = board.tasks
     .filter((x) => x.phaseId === t.phaseId && x.status === status && x.id !== t.id)
     .sort((a, b) => a.order - b.order);
   const i = Number.isInteger(index) ? Math.max(0, Math.min(index, col.length)) : col.length;
   col.splice(i, 0, t);
   t.status = status;
   col.forEach((x, n) => { x.order = n; });
-  t.updatedAt = now();
+  stampTaskTouch(t, false);
 }
 
 function phaseInput(b) {
@@ -724,10 +1276,12 @@ function taskFields(b, base = {}) {
 }
 
 function newTask(phase, fields, status, extra = {}) {
+  const board = getBoard();
   const st = TASK_STATUS.includes(status) ? status : 'todo';
-  db.tasks.filter((x) => x.phaseId === phase.id && x.status === st).forEach((x) => { x.order = (x.order || 0) + 1; });
+  board.tasks.filter((x) => x.phaseId === phase.id && x.status === st).forEach((x) => { x.order = (x.order || 0) + 1; });
   const t = { id: uid(), phaseId: phase.id, ...fields, status: st, origin: 'baseline', crId: null, createdAt: now(), updatedAt: now(), order: 0, ...extra };
-  db.tasks.push(t);
+  stampTaskTouch(t, true);
+  board.tasks.push(t);
   return t;
 }
 
@@ -745,7 +1299,7 @@ function normalizeProjectLinks(rawLinks) {
   }));
 }
 
-const stateWithMeta = (user, tenantSlug = activeTenantSlug) => {
+const stateWithMeta = (user, tenantSlug = getTenantSlug()) => {
   const allowed = allowedTenantsFor(user);
   let t = store.tenants[tenantSlug];
   if (!t || !allowed.some((x) => x.slug === t.slug)) {
@@ -756,8 +1310,12 @@ const stateWithMeta = (user, tenantSlug = activeTenantSlug) => {
   const tenantUsers = t ? usersForTenant(slug) : [];
   if (t && user && !tenantUsers.includes(user)) tenantUsers.push(user);
 
+  const { trash: _omittedTrash, teamsWebhook: _omittedTeams, ...boardPublic } = board;
+  const teamsCfg = board.teamsWebhook || {};
   return {
-    ...board,
+    ...boardPublic,
+    trashCount: Array.isArray(board.trash) ? board.trash.length : 0,
+    teamsWebhookEnabled: Boolean(teamsCfg.enabled && teamsCfg.url),
     log: Array.isArray(board.log) ? board.log.slice(0, 30) : [],
     tenant: t ? {
       slug: t.slug,
@@ -779,10 +1337,15 @@ const stateWithMeta = (user, tenantSlug = activeTenantSlug) => {
       isEnvSuperAdmin: user === SUPER_ADMIN_USER,
       authRequired: isAuthRequired(),
       users: tenantUsers,
+      mcpKeysCount: (store.users[user] && Array.isArray(store.users[user].mcpKeys)) ? store.users[user].mcpKeys.length : 0,
     },
   };
 };
-const saved = async (user) => { await save(activeTenantSlug); return stateWithMeta(user, activeTenantSlug); };
+const saved = async (user) => {
+  const slug = getTenantSlug();
+  await save(slug);
+  return stateWithMeta(user, slug);
+};
 
 function generateUniqueSlug(name, ignoreSlug = null) {
   let base = slugify(name);
@@ -798,16 +1361,22 @@ function generateUniqueSlug(name, ignoreSlug = null) {
 
 function buildAdminOverview() {
   const allSlugs = Object.keys(store.tenants);
+  const mem = process.memoryUsage();
   return {
     storage: pgReady ? 'postgresql' : 'local-file',
     pgConfigured,
     pgError,
+    memory: {
+      rssMb: Math.round((mem.rss / 1048576) * 10) / 10,
+      heapUsedMb: Math.round((mem.heapUsed / 1048576) * 10) / 10,
+    },
     superAdminEnvUser: SUPER_ADMIN_USER,
     tenants: Object.values(store.tenants).map((t) => ({
       slug: t.slug,
       name: t.name,
       desc: (t.board && t.board.projectDesc) || '',
       links: (t.board && t.board.projectLinks) || [],
+      teamsWebhook: normalizeTeamsWebhook(t.board && t.board.teamsWebhook, false),
       createdAt: t.createdAt,
       phasesCount: (t.board.phases || []).length,
       tasksCount: (t.board.tasks || []).length,
@@ -816,32 +1385,187 @@ function buildAdminOverview() {
         .filter((u) => u.role !== 'superadmin' && u.username !== SUPER_ADMIN_USER && Array.isArray(u.tenants) && u.tenants.includes(t.slug))
         .map((u) => u.username),
     })),
-    users: Object.values(store.users).map((u) => ({
-      username: u.username,
-      isEnvSuperAdmin: u.username === SUPER_ADMIN_USER,
-      role: (u.role === 'superadmin' || u.username === SUPER_ADMIN_USER) ? 'superadmin' : 'user',
-      hasPassword: Boolean(u.password),
-      tenants: (u.role === 'superadmin' || u.username === SUPER_ADMIN_USER)
-        ? allSlugs
-        : (Array.isArray(u.tenants) ? u.tenants.filter((s) => store.tenants[s]) : []),
-    })),
+    users: Object.values(store.users).map((u) => {
+      const keys = Array.isArray(u.mcpKeys) ? u.mcpKeys : [];
+      const lastUsed = keys.map((k) => k.lastUsedAt).filter(Boolean).sort().pop() || null;
+      return {
+        username: u.username,
+        isEnvSuperAdmin: u.username === SUPER_ADMIN_USER,
+        role: (u.role === 'superadmin' || u.username === SUPER_ADMIN_USER) ? 'superadmin' : 'user',
+        hasPassword: Boolean(u.password),
+        mcpKeysCount: keys.length,
+        lastMcpUsedAt: lastUsed,
+        tenants: (u.role === 'superadmin' || u.username === SUPER_ADMIN_USER)
+          ? allSlugs
+          : (Array.isArray(u.tenants) ? u.tenants.filter((s) => store.tenants[s]) : []),
+      };
+    }),
   };
 }
 
-route('GET', '/api/state', ({ user }) => stateWithMeta(user, activeTenantSlug));
-route('GET', '/api/rev', () => ({ rev: db.rev, latestLog: db.log[0] || null, tenant: activeTenantSlug }));
+const STATUS_NAME_ID = {
+  backlog: 'Backlog',
+  todo: 'To Do',
+  doing: 'In Progress',
+  review: 'Review',
+  done: 'Done',
+};
 
-/* ---------- Notifikasi & Riwayat (Paginated + Filter User/Project) ---------- */
-route('GET', '/api/notifications', ({ req, user }) => {
-  const parsed = new URL(req.url, 'http://localhost');
-  const scope = parsed.searchParams.get('scope') || 'project'; // 'project' | 'mine' | 'all'
-  const q = (parsed.searchParams.get('q') || '').trim().toLowerCase();
-  const limit = Math.max(5, Math.min(100, parseInt(parsed.searchParams.get('limit'), 10) || 20));
-  const reqPage = Math.max(1, parseInt(parsed.searchParams.get('page'), 10) || 1);
+function parseLogEntry(l, task = null) {
+  const rawText = String((l && l.text) || '').trim();
+  // Ekstrak aktor dari suffix "(oleh user ...)" jika l.by kosong
+  let actor = (l && l.by) || '';
+  const suffixMatch = rawText.match(/\s*\(oleh\s+([^·)]+?)(?:\s*·\s*via\s+MCP(?:\s*\(([^)]+)\))?)?\)\s*$/i);
+  if (!actor && suffixMatch) actor = suffixMatch[1].trim();
+  const clean = rawText
+    .replace(/\s*\(oleh\s+[^)]*(?:\([^)]*\)[^)]*)?\)\s*$/i, '')
+    .replace(/\s*\(via\s+MCP[^)]*\)\s*$/i, '')
+    .trim();
 
+  const fallbackTarget = (task && task.title) || '';
+  let kind = 'system';
+  let action = 'memperbarui';
+  let target = fallbackTarget;
+  let detail = '';
+  let toStatus = '';
+
+  let m;
+  if ((m = clean.match(/^Komentar pada "([^"]+)":\s*"([\s\S]+)"$/))) {
+    kind = 'comment';
+    action = 'mengomentari';
+    target = m[1];
+    detail = m[2];
+  } else if ((m = clean.match(/^Blocker baru pada "([^"]+)":\s*"([\s\S]+)"$/))) {
+    kind = 'blocker';
+    action = 'melaporkan blocker di';
+    target = m[1];
+    detail = m[2];
+  } else if ((m = clean.match(/^Blocker pada "([^"]+)" diselesaikan$/))) {
+    kind = 'blocker';
+    action = 'menyelesaikan blocker di';
+    target = m[1];
+    detail = 'Blocker ditandai selesai';
+  } else if ((m = clean.match(/^Status "([^"]+)" (?:dipindah|diubah) ke ([A-Z_]+)$/i))) {
+    kind = 'status';
+    const stKey = m[2].toLowerCase();
+    action = 'memindahkan status ke';
+    target = m[1];
+    toStatus = TASK_STATUS.includes(stKey) ? stKey : '';
+    detail = STATUS_NAME_ID[stKey] || m[2];
+  } else if ((m = clean.match(/^PIC "([^"]+)" diperbarui:\s*(.+)$/))) {
+    kind = 'task';
+    action = 'mengubah PIC';
+    target = m[1];
+    detail = m[2] === 'kosong' ? 'PIC dikosongkan' : `PIC: ${m[2]}`;
+  } else if ((m = clean.match(/^Deadline "([^"]+)" diubah ke\s*(.+)$/))) {
+    kind = 'task';
+    action = 'mengubah deadline';
+    target = m[1];
+    detail = m[2] === 'kosong' ? 'Deadline dihapus' : `Deadline: ${m[2]}`;
+  } else if ((m = clean.match(/^Link Doksli pada "([^"]+)" diperbarui$/))) {
+    kind = 'task';
+    action = 'memperbarui link doksli';
+    target = m[1];
+  } else if ((m = clean.match(/^Deskripsi "([^"]+)" diperbarui$/))) {
+    kind = 'task';
+    action = 'memperbarui deskripsi';
+    target = m[1];
+  } else if ((m = clean.match(/^Judul card diubah menjadi "([^"]+)"$/))) {
+    kind = 'task';
+    action = 'mengubah judul card';
+    target = m[1];
+  } else if ((m = clean.match(/^Ide "([^"]+)" ditambahkan ke Backlog \(([^)]+)\)$/))) {
+    kind = 'task';
+    action = 'menambahkan ide ke Backlog';
+    target = m[1];
+    toStatus = 'backlog';
+    detail = m[2];
+  } else if ((m = clean.match(/^Item "([^"]+)" ditambahkan ke (.+)$/))) {
+    kind = 'task';
+    action = 'menambahkan scope baru';
+    target = m[1];
+    detail = m[2];
+  } else if ((m = clean.match(/^Item "([^"]+)" dipindah dari (.+?) ke (.+)$/))) {
+    kind = 'task';
+    action = 'memindahkan phase';
+    target = m[1];
+    detail = `${m[2]} → ${m[3]}`;
+  } else if ((m = clean.match(/^Item "([^"]+)" dipulihkan dari Sampah ke (.+)$/))) {
+    kind = 'task';
+    action = 'memulihkan item dari Sampah';
+    target = m[1];
+    detail = `Ke ${m[2]}`;
+  } else if ((m = clean.match(/^Item "([^"]+)" dihapus(?: ke Sampah)? dari (.+)$/))) {
+    kind = 'task';
+    action = 'menghapus item';
+    target = m[1];
+    detail = `Dari ${m[2]}`;
+  } else if ((m = clean.match(/^Timeline "([^"]+)" berubah:\s*(.+?)\s+menjadi\s+(.+)$/))) {
+    kind = 'phase';
+    action = 'mengubah jadwal timeline';
+    target = m[1];
+    detail = `${m[2]}  →  ${m[3]}`;
+  } else if ((m = clean.match(/^Scope "([^"]+)" DIKUNCI\s*\((.+)\)$/))) {
+    kind = 'phase';
+    action = 'mengunci baseline scope';
+    target = m[1];
+    detail = m[2];
+  } else if ((m = clean.match(/^Kunci scope "([^"]+)" dibuka kembali$/))) {
+    kind = 'phase';
+    action = 'membuka kunci scope';
+    target = m[1];
+  } else if ((m = clean.match(/^Phase(?: baru)? "([^"]+)"\s+(.+)$/))) {
+    kind = 'phase';
+    target = m[1];
+    const rest = m[2];
+    if (rest.startsWith('dibuat')) { action = 'membuat phase baru'; detail = rest.replace(/^dibuat\s*/, '').replace(/^\(|\)$/g, ''); }
+    else if (rest.startsWith('dihapus')) { action = 'menghapus phase'; detail = rest.replace(/^dihapus\s*(?:ke Sampah\s*)?/, '').replace(/^\(|\)$/g, ''); }
+    else if (rest.startsWith('dipulihkan')) { action = 'memulihkan phase dari Sampah'; detail = rest.replace(/^dipulihkan dari Sampah\s*/, '').replace(/^\(|\)$/g, ''); }
+    else { action = 'memperbarui phase'; detail = rest === 'diperbarui' ? '' : rest; }
+  } else if ((m = clean.match(/^Change request "([^"]+)"\s+(.+)$/i))) {
+    kind = 'cr';
+    target = m[1];
+    const rest = m[2];
+    if (rest.startsWith('diajukan')) { action = 'mengajukan Change Request'; detail = rest.replace(/^diajukan\s*/, ''); }
+    else if (rest.startsWith('DISETUJUI')) { action = 'menyetujui Change Request'; detail = rest.replace(/^DISETUJUI\s*/, ''); }
+    else if (rest.startsWith('DIGESER')) { action = 'menggeser Change Request'; detail = rest.replace(/^DIGESER\s*/, ''); }
+    else if (rest.startsWith('DITOLAK')) { action = 'menolak Change Request'; detail = rest.replace(/^DITOLAK:?\s*/, ''); }
+    else { action = 'memperbarui Change Request'; detail = rest; }
+  } else {
+    action = 'aktivitas';
+    detail = clean;
+  }
+
+  return { actor, kind, action, target, detail, toStatus };
+}
+
+route('GET', '/api/state', ({ user }) => stateWithMeta(user, getTenantSlug()));
+route('GET', '/api/rev', () => {
+  const b = getBoard();
+  const latest = (b && b.log && b.log[0]) || null;
+  let enrichedLatest = latest;
+  if (latest) {
+    const task = latest.taskId && b && Array.isArray(b.tasks) ? b.tasks.find((x) => x.id === latest.taskId) : null;
+    const p = parseLogEntry(latest, task);
+    enrichedLatest = {
+      ...latest,
+      by: p.actor || latest.by || '',
+      kind: p.kind,
+      action: p.action,
+      target: p.target,
+      detail: p.detail,
+      toStatus: p.toStatus,
+      taskTitle: task ? task.title : '',
+      taskStatus: task ? task.status : '',
+    };
+  }
+  return { rev: b ? b.rev : 0, latestLog: enrichedLatest, tenant: getTenantSlug() };
+});
+
+function queryNotifications({ user, scope = 'project', kind = 'all', q = '', limit = 20, reqPage = 1, activeSlug = getTenantSlug() }) {
   const allowed = allowedTenantsFor(user);
   const targetTenants = scope === 'project'
-    ? allowed.filter((t) => t.slug === activeTenantSlug)
+    ? allowed.filter((t) => t.slug === activeSlug)
     : allowed;
   const scannedTenants = targetTenants.length ? targetTenants : (allowed[0] ? [allowed[0]] : []);
 
@@ -849,38 +1573,58 @@ route('GET', '/api/notifications', ({ req, user }) => {
   const userWordRe = userLower
     ? new RegExp(`(^|[^a-z0-9._-])${userLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9._-]|$)`, 'i')
     : null;
+  const ql = (q || '').trim().toLowerCase();
 
   const allItems = [];
   for (const t of scannedTenants) {
     const tBoard = t.board || {};
     const taskMap = new Map((tBoard.tasks || []).map((x) => [x.id, x]));
+    const phaseMap = new Map((tBoard.phases || []).map((p) => [p.id, p.name]));
     const logs = Array.isArray(tBoard.log) ? tBoard.log : [];
 
     for (const l of logs) {
       const task = l.taskId ? taskMap.get(l.taskId) : null;
+      const parsed = parseLogEntry(l, task);
       const pics = Array.from(new Set([
         ...(Array.isArray(l.assignees) ? l.assignees : []),
         ...(task && Array.isArray(task.assignees) ? task.assignees : []),
       ]));
+      const actor = parsed.actor || l.by || '';
       const isPic = Boolean(userLower && pics.some((p) => p.toLowerCase() === userLower));
       const isCommenter = Boolean(userLower && task && Array.isArray(task.comments) && task.comments.some((c) => (c.user || '').toLowerCase() === userLower));
       const isMentioned = Boolean(userWordRe && userWordRe.test(l.text || ''));
-      const isByMe = Boolean(userLower && (l.by || '').toLowerCase() === userLower);
+      const isByMe = Boolean(userLower && actor.toLowerCase() === userLower);
       const isRelatedToMe = isPic || isCommenter || isMentioned || isByMe;
 
       if (scope === 'mine' && !isRelatedToMe) continue;
 
-      if (q) {
-        const hay = `${l.text || ''} ${t.name || ''} ${task ? task.title : ''} ${pics.join(' ')} ${l.by || ''}`.toLowerCase();
-        if (!hay.includes(q)) continue;
+      if (kind && kind !== 'all') {
+        if (kind === 'comment' && parsed.kind !== 'comment') continue;
+        else if (kind === 'blocker' && parsed.kind !== 'blocker') continue;
+        else if (kind === 'status' && parsed.kind !== 'status' && parsed.kind !== 'task') continue;
+        else if (kind === 'timeline' && parsed.kind !== 'phase' && parsed.kind !== 'cr') continue;
+      }
+
+      if (ql) {
+        const hay = `${l.text || ''} ${t.name || ''} ${task ? task.title : ''} ${parsed.target} ${parsed.detail} ${pics.join(' ')} ${actor} ${l.agent || ''}`.toLowerCase();
+        if (!hay.includes(ql)) continue;
       }
 
       allItems.push({
         ts: l.ts,
         text: l.text,
-        by: l.by || '',
+        by: actor,
+        via: l.via === 'mcp' ? 'mcp' : '',
+        agent: l.agent || '',
+        kind: parsed.kind,
+        action: parsed.action,
+        target: parsed.target,
+        detail: parsed.detail,
+        toStatus: parsed.toStatus,
         taskId: l.taskId || null,
         taskTitle: task ? task.title : '',
+        taskStatus: task ? task.status : '',
+        phaseName: task ? (phaseMap.get(task.phaseId) || '') : '',
         assignees: pics,
         isPic,
         isRelatedToMe,
@@ -892,20 +1636,95 @@ route('GET', '/api/notifications', ({ req, user }) => {
 
   allItems.sort((a, b) => (b.ts || '').localeCompare(a.ts || ''));
 
+  const lim = Math.max(1, Math.min(100, parseInt(limit, 10) || 20));
   const total = allItems.length;
-  const totalPages = Math.max(1, Math.ceil(total / limit));
-  const page = Math.min(reqPage, totalPages);
-  const offset = (page - 1) * limit;
-  const items = allItems.slice(offset, offset + limit);
+  const totalPages = Math.max(1, Math.ceil(total / lim));
+  const page = Math.min(Math.max(1, parseInt(reqPage, 10) || 1), totalPages);
+  const offset = (page - 1) * lim;
+  const items = allItems.slice(offset, offset + lim);
 
   return {
     scope,
+    kind,
     page,
-    limit,
+    limit: lim,
     total,
     totalPages,
     hasMore: offset + items.length < total,
+    latestTs: allItems[0] ? allItems[0].ts : '',
     items,
+  };
+}
+
+/* ---------- Notifikasi & Riwayat (Paginated + Filter User/Project/Kind) ---------- */
+route('GET', '/api/notifications', ({ req, user }) => {
+  const parsed = new URL(req.url, 'http://localhost');
+  return queryNotifications({
+    user,
+    scope: parsed.searchParams.get('scope') || 'project',
+    kind: parsed.searchParams.get('kind') || 'all',
+    q: parsed.searchParams.get('q') || '',
+    limit: Math.max(5, Math.min(100, parseInt(parsed.searchParams.get('limit'), 10) || 20)),
+    reqPage: Math.max(1, parseInt(parsed.searchParams.get('page'), 10) || 1),
+    activeSlug: getTenantSlug(),
+  });
+});
+
+/* ---------- Auth: Self-Service MCP API Keys ---------- */
+route('GET', '/api/auth/mcp-keys', ({ user }) => {
+  if (!user) throw new HttpError(401, 'Silakan login terlebih dahulu');
+  const u = store.users[user];
+  if (!u) throw notFound('User tidak ditemukan');
+  const keys = Array.isArray(u.mcpKeys) ? u.mcpKeys : [];
+  return {
+    endpoint: '/mcp',
+    limit: MCP_KEY_LIMIT,
+    keys: keys.map(publicMcpKey),
+  };
+});
+
+route('POST', '/api/auth/mcp-keys', async ({ body, user }) => {
+  if (!user) throw new HttpError(401, 'Silakan login terlebih dahulu');
+  const u = store.users[user];
+  if (!u) throw notFound('User tidak ditemukan');
+  u.mcpKeys = Array.isArray(u.mcpKeys) ? u.mcpKeys : [];
+  if (u.mcpKeys.length >= MCP_KEY_LIMIT) {
+    throw bad(`Maksimal ${MCP_KEY_LIMIT} MCP key per akun. Hapus key lama terlebih dahulu.`);
+  }
+  const label = str(body.label, 60) || 'AI Agent';
+  const rawKey = `pb_live_${crypto.randomBytes(20).toString('hex')}`;
+  const item = {
+    id: uid(),
+    label,
+    prefix: rawKey.slice(0, 14),
+    hash: hashToken(rawKey),
+    createdAt: now(),
+    lastUsedAt: null,
+    lastAgent: '',
+  };
+  u.mcpKeys.unshift(item);
+  rebuildMcpKeyIndex();
+  await saveMetaAndTenant(null);
+  return {
+    key: rawKey,
+    item: publicMcpKey(item),
+    endpoint: '/mcp',
+    keys: u.mcpKeys.map(publicMcpKey),
+  };
+});
+
+route('DELETE', '/api/auth/mcp-keys/:id', async ({ params, user }) => {
+  if (!user) throw new HttpError(401, 'Silakan login terlebih dahulu');
+  const u = store.users[user];
+  if (!u) throw notFound('User tidak ditemukan');
+  const before = Array.isArray(u.mcpKeys) ? u.mcpKeys.length : 0;
+  u.mcpKeys = (u.mcpKeys || []).filter((k) => k.id !== params.id);
+  if (u.mcpKeys.length === before) throw notFound('MCP key tidak ditemukan');
+  rebuildMcpKeyIndex();
+  await saveMetaAndTenant(null);
+  return {
+    ok: true,
+    keys: u.mcpKeys.map(publicMcpKey),
   };
 });
 
@@ -919,13 +1738,13 @@ route('POST', '/api/auth/password', async ({ body, user }) => {
   if (!u) throw notFound('User tidak ditemukan');
   const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
   const newPassword = typeof body.newPassword === 'string' ? body.newPassword.trim() : '';
-  if (u.password && !safeEq(u.password, currentPassword)) {
+  if (u.password && !verifyPassword(u.password, currentPassword)) {
     throw bad('Password lama tidak sesuai');
   }
   if (!newPassword || newPassword.length < 3) {
     throw bad('Password baru minimal 3 karakter');
   }
-  u.password = newPassword;
+  u.password = hashPassword(newPassword);
   store.authEnabled = true;
   await saveMetaAndTenant(null);
   return { ok: true };
@@ -937,7 +1756,7 @@ route('GET', '/api/admin/overview', ({ user }) => {
   return buildAdminOverview();
 });
 
-route('POST', '/api/admin/tenants', async ({ body, user }) => {
+route('POST', '/api/admin/tenants', async ({ body, req, user }) => {
   if (!isSuperAdmin(user)) throw forbidden('Hanya Admin yang dapat membuat Project baru');
   const name = str(body.name, 80);
   if (!name) throw bad('Nama project wajib diisi');
@@ -946,6 +1765,13 @@ route('POST', '/api/admin/tenants', async ({ body, user }) => {
   const newBoard = seed();
   newBoard.projectDesc = str(body.desc, 2000);
   newBoard.projectLinks = normalizeProjectLinks(body.links);
+  if (body.teamsWebhook !== undefined) {
+    const originFallback = req && req.headers && req.headers.origin ? req.headers.origin : '';
+    newBoard.teamsWebhook = normalizeTeamsWebhook({
+      ...body.teamsWebhook,
+      publicUrl: body.teamsWebhook.publicUrl || originFallback,
+    }, true);
+  }
   newBoard.log = [{ ts: now(), text: `Project "${name}" dibuat (oleh ${user})`, by: user, taskId: null }];
 
   store.tenants[slug] = {
@@ -971,7 +1797,7 @@ route('POST', '/api/admin/tenants', async ({ body, user }) => {
   };
 });
 
-route('PATCH', '/api/admin/tenants/:slug', async ({ params, body, user }) => {
+route('PATCH', '/api/admin/tenants/:slug', async ({ params, body, req, user }) => {
   if (!isSuperAdmin(user)) throw forbidden('Hanya Admin yang dapat mengubah Project');
   const oldSlug = params.slug;
   const t = store.tenants[oldSlug];
@@ -996,8 +1822,9 @@ route('PATCH', '/api/admin/tenants/:slug', async ({ params, body, user }) => {
         u.tenants = Array.from(new Set(u.tenants.map((s) => (s === oldSlug ? newSlug : s))));
       }
     }
-    if (activeTenantSlug === oldSlug) {
-      activeTenantSlug = newSlug;
+    const ctx = getCtx();
+    if (ctx.tenantSlug === oldSlug) {
+      ctx.tenantSlug = newSlug;
     }
     await deleteTenantFromPostgres(oldSlug);
   }
@@ -1007,6 +1834,13 @@ route('PATCH', '/api/admin/tenants/:slug', async ({ params, body, user }) => {
   }
   if (body.links !== undefined) {
     t.board.projectLinks = normalizeProjectLinks(body.links);
+  }
+  if (body.teamsWebhook !== undefined) {
+    const originFallback = (req && req.headers && req.headers.origin) || (t.board.teamsWebhook && t.board.teamsWebhook.publicUrl) || '';
+    t.board.teamsWebhook = normalizeTeamsWebhook({
+      ...body.teamsWebhook,
+      publicUrl: (body.teamsWebhook && body.teamsWebhook.publicUrl) || originFallback,
+    }, true);
   }
   if (Array.isArray(body.members)) {
     const memberSet = new Set(body.members.map((m) => str(m, 60)).filter(Boolean));
@@ -1028,6 +1862,34 @@ route('PATCH', '/api/admin/tenants/:slug', async ({ params, body, user }) => {
   };
 });
 
+route('POST', '/api/admin/tenants/:slug/test-teams', async ({ params, body, req, user }) => {
+  if (!isSuperAdmin(user)) throw forbidden('Hanya Admin yang dapat menguji Teams Webhook');
+  const t = store.tenants[params.slug];
+  if (!t) throw notFound('Project tidak ditemukan');
+  const rawUrl = (body && body.url) || (t.board && t.board.teamsWebhook && t.board.teamsWebhook.url) || '';
+  const url = validateTeamsWebhookUrl(rawUrl);
+  if (!url) throw bad('Masukkan URL Teams Workflows Webhook terlebih dahulu');
+  const baseUrl = (body && body.publicUrl)
+    || (t.board && t.board.teamsWebhook && t.board.teamsWebhook.publicUrl)
+    || (req && req.headers && req.headers.origin)
+    || '';
+  const payload = buildTeamsAdaptiveCard({
+    tenant: t,
+    logEntry: { by: user, via: 'web', agent: '' },
+    parsed: { actor: user, kind: 'system', action: 'menguji koneksi', target: t.name, detail: '' },
+    task: null,
+    phaseName: '',
+    baseUrl,
+    isTest: true,
+  });
+  try {
+    await postToTeamsWebhook(url, payload);
+    return { ok: true, message: 'Kartu tes berhasil dikirim ke Microsoft Teams' };
+  } catch (err) {
+    throw bad(`Gagal mengirim ke Microsoft Teams (${err.message}). Pastikan URL Workflows benar & aktif.`);
+  }
+});
+
 route('DELETE', '/api/admin/tenants/:slug', async ({ params, user }) => {
   if (!isSuperAdmin(user)) throw forbidden('Hanya Admin yang dapat menghapus Project');
   const slug = params.slug;
@@ -1039,8 +1901,7 @@ route('DELETE', '/api/admin/tenants/:slug', async ({ params, user }) => {
       u.tenants = u.tenants.filter((s) => s !== slug);
     }
   }
-  saveLocalStoreSync();
-  await syncUsersToPostgres();
+  await saveMetaAndTenant(null);
   await deleteTenantFromPostgres(slug);
   const nextSlug = Object.keys(store.tenants)[0];
   return {
@@ -1068,15 +1929,17 @@ route('POST', '/api/admin/users', async ({ body, user }) => {
 
   store.users[username] = {
     username,
-    password: password || (existing ? existing.password : ''),
+    password: password ? hashPassword(password) : (existing ? existing.password : ''),
     role,
     tenants,
+    mcpKeys: existing && Array.isArray(existing.mcpKeys) ? existing.mcpKeys : [],
   };
+  rebuildMcpKeyIndex();
   store.authEnabled = Object.values(store.users).some((u) => Boolean(u.password));
   await saveMetaAndTenant(null);
   return {
     overview: buildAdminOverview(),
-    state: stateWithMeta(user, activeTenantSlug),
+    state: stateWithMeta(user, getTenantSlug()),
   };
 });
 
@@ -1087,22 +1950,24 @@ route('DELETE', '/api/admin/users/:username', async ({ params, user }) => {
   if (target === user) throw bad('Tidak dapat menghapus akun yang sedang digunakan');
   if (!store.users[target]) throw notFound('User tidak ditemukan');
   delete store.users[target];
+  rebuildMcpKeyIndex();
   await saveMetaAndTenant(null);
   return {
     overview: buildAdminOverview(),
-    state: stateWithMeta(user, activeTenantSlug),
+    state: stateWithMeta(user, getTenantSlug()),
   };
 });
 
 route('GET', '/api/export', ({ user }) => {
   if (!isSuperAdmin(user)) throw forbidden('Hanya Admin yang memiliki izin untuk export database');
+  const slug = getTenantSlug();
   return {
     __send: true, status: 200,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      'Content-Disposition': `attachment; filename="kanban-${activeTenantSlug}-${todayStr()}.json"`,
+      'Content-Disposition': `attachment; filename="kanban-${slug}-${todayStr()}.json"`,
     },
-    body: JSON.stringify(db, null, 1),
+    body: JSON.stringify(getBoard(), null, 1),
   };
 });
 
@@ -1111,33 +1976,39 @@ route('POST', '/api/import', ({ body, user }) => {
   let nd;
   try { nd = normalize(body); } catch (e) { throw bad('File backup tidak valid: ' + e.message); }
   backupNow();
-  nd.rev = db.rev;
-  store.tenants[activeTenantSlug].board = nd;
-  db = nd;
-  addLog(`Data project "${store.tenants[activeTenantSlug].name}" diimpor dari file backup`, user);
+  const slug = getTenantSlug();
+  nd.rev = getBoard().rev;
+  store.tenants[slug].board = nd;
+  getCtx().board = nd;
+  addLog(`Data project "${store.tenants[slug].name}" diimpor dari file backup`, user);
   return saved(user);
 });
 
 route('POST', '/api/reset', ({ body, user }) => {
   if (!isSuperAdmin(user)) throw forbidden('Hanya Super Admin yang memiliki izin untuk reset / clear database');
   backupNow();
-  const rev = db.rev;
+  const slug = getTenantSlug();
+  const rev = getBoard().rev;
+  let nextBoard;
   if (body && body.mode === 'seed') {
-    db = seed();
-    db.rev = rev;
+    nextBoard = seed();
+    nextBoard.rev = rev;
+    store.tenants[slug].board = nextBoard;
+    getCtx().board = nextBoard;
     addLog('Database project di-reset ke data awal (Phase 1)', user);
   } else {
-    db = { rev, phases: [], tasks: [], changes: [], log: [] };
+    nextBoard = { rev, projectDesc: '', projectLinks: [], phases: [], tasks: [], changes: [], log: [], trash: [] };
+    store.tenants[slug].board = nextBoard;
+    getCtx().board = nextBoard;
     addLog('Database project dikosongkan (Clear DB)', user);
   }
-  store.tenants[activeTenantSlug].board = db;
   return saved(user);
 });
 
 /* phases */
 route('POST', '/api/phases', ({ body, user }) => {
   const p = { id: uid(), ...phaseInput(body), locked: false, approvedAt: null, baselineCount: 0 };
-  db.phases.push(p);
+  getBoard().phases.push(p);
   addLog(`Phase "${p.name}" dibuat (${p.start} → ${p.end})`, user);
   return saved(user);
 });
@@ -1158,23 +2029,26 @@ route('PATCH', '/api/phases/:id', ({ params, body, user }) => {
 });
 
 route('DELETE', '/api/phases/:id', ({ params, user }) => {
+  const board = getBoard();
   const p = mustPhase(params.id);
-  const removedTasks = db.tasks.filter((t) => t.phaseId === p.id).length;
-  db.tasks = db.tasks.filter((t) => t.phaseId !== p.id);
-  db.changes = db.changes.filter((c) => !(c.status === 'pending' && c.phaseId === p.id));
-  db.phases = db.phases.filter((x) => x.id !== p.id);
-  addLog(`Phase "${p.name}" dihapus${removedTasks ? ` (beserta ${removedTasks} item scope)` : ''}`, user);
+  const removedTasks = board.tasks.filter((t) => t.phaseId === p.id);
+  pushToTrash(board, { type: 'phase', phaseName: p.name, item: p, tasks: removedTasks });
+  board.tasks = board.tasks.filter((t) => t.phaseId !== p.id);
+  board.changes = board.changes.filter((c) => !(c.status === 'pending' && c.phaseId === p.id));
+  board.phases = board.phases.filter((x) => x.id !== p.id);
+  addLog(`Phase "${p.name}" dihapus ke Sampah${removedTasks.length ? ` (beserta ${removedTasks.length} item)` : ''}`, user);
   return saved(user);
 });
 
 route('POST', '/api/phases/:id/lock', ({ params, body, user }) => {
+  const board = getBoard();
   const p = mustPhase(params.id);
   const lock = !!body.locked;
   if (lock === p.locked) return stateWithMeta(user);
   p.locked = lock;
   if (lock) {
     p.approvedAt = now();
-    p.baselineCount = db.tasks.filter((t) => t.phaseId === p.id).length;
+    p.baselineCount = board.tasks.filter((t) => t.phaseId === p.id && t.status !== 'backlog').length;
     addLog(`Scope "${p.name}" DIKUNCI (${p.baselineCount} item disetujui sebagai baseline)`, user);
   } else {
     addLog(`Kunci scope "${p.name}" dibuka kembali`, user);
@@ -1185,21 +2059,27 @@ route('POST', '/api/phases/:id/lock', ({ params, body, user }) => {
 /* tasks */
 route('POST', '/api/tasks', ({ body, user }) => {
   const phase = mustPhase(body.phaseId);
-  if (phase.locked) throw conflict(`Scope "${phase.name}" sudah terkunci. Ajukan sebagai Change Request.`);
-  const t = newTask(phase, taskFields(body), body.status);
-  addLog(`Item "${t.title}" ditambahkan ke ${phase.name}`, user, t.id);
+  const st = TASK_STATUS.includes(body.status) ? body.status : 'todo';
+  if (phase.locked && st !== 'backlog') throw conflict(`Scope "${phase.name}" sudah terkunci. Ajukan sebagai Change Request.`);
+  const t = newTask(phase, taskFields(body), st);
+  addLog(st === 'backlog'
+    ? `Ide "${t.title}" ditambahkan ke Backlog (${phase.name})`
+    : `Item "${t.title}" ditambahkan ke ${phase.name}`, user, t.id);
   return saved(user);
 });
 
 route('PATCH', '/api/tasks/:id', ({ params, body, user }) => {
   const t = mustTask(params.id);
+  if (typeof body.expectedUpdatedAt === 'string' && body.expectedUpdatedAt && t.updatedAt && body.expectedUpdatedAt !== t.updatedAt) {
+    throw conflict('Task ini baru saja diubah oleh pengguna/agent lain. Muat ulang data terbaru sebelum menyimpan.');
+  }
   const oldStatus = t.status;
   const oldTitle = t.title;
   Object.assign(t, taskFields(body, t));
   const want = TASK_STATUS.includes(body.status) ? body.status : t.status;
   if (body.phaseId && body.phaseId !== t.phaseId) {
     const to = mustPhase(body.phaseId);
-    if (to.locked) throw conflict(`Scope "${to.name}" sudah terkunci. Ajukan sebagai Change Request.`);
+    if (to.locked && want !== 'backlog') throw conflict(`Scope "${to.name}" sudah terkunci. Ajukan sebagai Change Request.`);
     const from = findPhase(t.phaseId);
     addLog(`Item "${t.title}" dipindah dari ${from ? from.name : '?'} ke ${to.name}${from && from.locked ? ' (scope phase asal berkurang)' : ''}`, user, t.id);
     t.phaseId = to.id;
@@ -1218,7 +2098,7 @@ route('PATCH', '/api/tasks/:id', ({ params, body, user }) => {
   } else if (body.title !== undefined && t.title !== oldTitle) {
     addLog(`Judul card diubah menjadi "${t.title}"`, user, t.id);
   }
-  t.updatedAt = now();
+  stampTaskTouch(t, false);
   return saved(user);
 });
 
@@ -1235,12 +2115,20 @@ route('POST', '/api/tasks/:id/move', ({ params, body, user }) => {
 
 /* blockers on task */
 route('POST', '/api/tasks/:id/blockers', ({ params, body, user }) => {
+  const ctx = getCtx();
   const t = mustTask(params.id);
   const text = str(body.text, 500);
   if (!text) throw bad('Isi catatan blocker tidak boleh kosong');
   t.blockers = t.blockers || [];
-  t.blockers.push({ id: uid(), text, by: user || 'admin', ts: now() });
-  t.updatedAt = now();
+  t.blockers.push({
+    id: uid(),
+    text,
+    by: user || 'admin',
+    ts: now(),
+    via: ctx.via === 'mcp' ? 'mcp' : '',
+    agent: ctx.via === 'mcp' ? str(ctx.agent, 60) : '',
+  });
+  stampTaskTouch(t, false);
   addLog(`Blocker baru pada "${t.title}": "${str(text, 80)}"`, user, t.id);
   return saved(user);
 });
@@ -1248,20 +2136,28 @@ route('POST', '/api/tasks/:id/blockers', ({ params, body, user }) => {
 route('DELETE', '/api/tasks/:id/blockers/:bid', ({ params, user }) => {
   const t = mustTask(params.id);
   t.blockers = (t.blockers || []).filter((b) => b.id !== params.bid);
-  t.updatedAt = now();
+  stampTaskTouch(t, false);
   addLog(`Blocker pada "${t.title}" diselesaikan`, user, t.id);
   return saved(user);
 });
 
 /* comments on task */
 route('POST', '/api/tasks/:id/comments', ({ params, body, user }) => {
+  const ctx = getCtx();
   const t = mustTask(params.id);
   const text = str(body.text, 1000);
   if (!text) throw bad('Isi komentar tidak boleh kosong');
   const sender = user || str(body.user, 60) || 'user';
   t.comments = t.comments || [];
-  t.comments.push({ id: uid(), user: sender, text, ts: now() });
-  t.updatedAt = now();
+  t.comments.push({
+    id: uid(),
+    user: sender,
+    text,
+    ts: now(),
+    via: ctx.via === 'mcp' ? 'mcp' : '',
+    agent: ctx.via === 'mcp' ? str(ctx.agent, 60) : '',
+  });
+  stampTaskTouch(t, false);
   addLog(`Komentar pada "${t.title}": "${str(text, 80)}"`, sender, t.id);
   return saved(user);
 });
@@ -1269,20 +2165,44 @@ route('POST', '/api/tasks/:id/comments', ({ params, body, user }) => {
 route('DELETE', '/api/tasks/:id/comments/:cid', ({ params, user }) => {
   const t = mustTask(params.id);
   t.comments = (t.comments || []).filter((c) => c.id !== params.cid);
-  t.updatedAt = now();
+  stampTaskTouch(t, false);
   return saved(user);
 });
 
 route('DELETE', '/api/tasks/:id', ({ params, user }) => {
+  const board = getBoard();
   const t = mustTask(params.id);
   const p = findPhase(t.phaseId);
-  db.tasks = db.tasks.filter((x) => x.id !== t.id);
-  addLog(`Item "${t.title}" dihapus dari ${p ? p.name : '?'}${p && p.locked ? ' (scope berkurang)' : ''}`, user);
+  pushToTrash(board, { type: 'task', phaseName: p ? p.name : '', item: t });
+  board.tasks = board.tasks.filter((x) => x.id !== t.id);
+  addLog(`Item "${t.title}" dihapus ke Sampah dari ${p ? p.name : '?'}${p && p.locked ? ' (scope berkurang)' : ''}`, user);
+  return saved(user);
+});
+
+/* trash / soft-delete recovery */
+route('GET', '/api/trash', () => {
+  const board = getBoard();
+  return { items: Array.isArray(board.trash) ? board.trash : [] };
+});
+
+route('POST', '/api/trash/:id/restore', ({ params, user }) => {
+  restoreTrashItem(params.id, user);
+  return saved(user);
+});
+
+route('DELETE', '/api/trash/:id', ({ params, user }) => {
+  if (!isSuperAdmin(user)) throw forbidden('Hanya Admin yang dapat menghapus permanen item di Sampah');
+  const board = getBoard();
+  board.trash = Array.isArray(board.trash) ? board.trash : [];
+  const before = board.trash.length;
+  board.trash = board.trash.filter((x) => x.id !== params.id);
+  if (board.trash.length === before) throw notFound('Item di Sampah tidak ditemukan');
   return saved(user);
 });
 
 /* change requests */
 route('POST', '/api/changes', ({ body, user }) => {
+  const board = getBoard();
   const title = str(body.title, 200);
   if (!title) throw bad('Judul perubahan wajib diisi');
   const phase = mustPhase(body.phaseId);
@@ -1293,12 +2213,13 @@ route('POST', '/api/changes', ({ body, user }) => {
     decidedPhaseId: null, decidedPhaseName: '', decisionNote: '', extendDays: 0, taskId: null,
     createdAt: now(), decidedAt: null,
   };
-  db.changes.push(c);
+  board.changes.push(c);
   addLog(`Change request "${c.title}" diajukan${c.requestedBy ? ' oleh ' + c.requestedBy : ''} (saat ${phase.name})`, user);
   return saved(user);
 });
 
 route('POST', '/api/changes/:id/decide', ({ params, body, user }) => {
+  const board = getBoard();
   const c = mustChange(params.id);
   if (c.status !== 'pending') throw conflict('Change request ini sudah diputuskan');
   const decision = body.decision;
@@ -1326,7 +2247,7 @@ route('POST', '/api/changes/:id/decide', ({ params, body, user }) => {
         id: uid(), name: `Phase ${s.length + 1}`, goal: 'Lanjutan & Change Request',
         start, end: addDays(start, 13), status: 'planned', locked: false, approvedAt: null, baselineCount: 0,
       };
-      db.phases.push(target);
+      board.phases.push(target);
       addLog(`Phase baru "${target.name}" otomatis dibuat untuk menampung Change Request`, user);
     }
     if (!target) throw bad('Belum ada phase berikutnya. Buat phase baru dulu di Timeline.');
@@ -1353,9 +2274,10 @@ route('POST', '/api/changes/:id/decide', ({ params, body, user }) => {
 });
 
 route('DELETE', '/api/changes/:id', ({ params, user }) => {
+  const board = getBoard();
   const c = mustChange(params.id);
   if (c.status !== 'pending') throw conflict('Hanya permintaan yang masih menunggu yang bisa dihapus');
-  db.changes = db.changes.filter((x) => x.id !== c.id);
+  board.changes = board.changes.filter((x) => x.id !== c.id);
   addLog(`Change request "${c.title}" ditarik/dihapus`, user);
   return saved(user);
 });
@@ -1417,7 +2339,7 @@ function readBody(req) {
 
 const SPA_PATH_RE = /^\/(?:(timeline|kanban|card\/[a-zA-Z0-9_-]+|kanban\/card\/[a-zA-Z0-9_-]+)|([a-zA-Z0-9_-]+)(?:\/(timeline|kanban|card\/[a-zA-Z0-9_-]+|kanban\/card\/[a-zA-Z0-9_-]+))?)\/?$/;
 
-function applyRequestTenantContext(req, parsedUrl, user) {
+function resolveRequestTenant(req, parsedUrl, user) {
   if (parsedUrl.pathname.startsWith('/api/auth/')) return null;
   const allowed = allowedTenantsFor(user);
   if (!allowed.length) {
@@ -1434,26 +2356,134 @@ function applyRequestTenantContext(req, parsedUrl, user) {
     }
     target = allowed[0];
   }
-  activeTenantSlug = target.slug;
-  db = target.board;
   return target;
 }
+
+const createMcpHandler = require('./mcp');
+const handleMcpRequest = createMcpHandler({
+  TASK_STATUS,
+  PRIORITY,
+  PHASE_STATUS,
+  HttpError,
+  bad,
+  conflict,
+  notFound,
+  forbidden,
+  uid,
+  now,
+  str,
+  slugify,
+  addDays,
+  diffDays,
+  todayStr,
+  getStore: () => store,
+  allowedTenantsFor,
+  usersForTenant,
+  isSuperAdmin,
+  reqCtx,
+  withTenantLock,
+  getBoard,
+  getTenantSlug,
+  getCtx,
+  findPhase,
+  mustPhase,
+  mustTask,
+  mustChange,
+  sortedPhases,
+  nextPhaseOf,
+  shiftLater,
+  phaseInput,
+  taskFields,
+  newTask,
+  moveTask,
+  stampTaskTouch,
+  addLog,
+  save,
+  pushToTrash,
+  restoreTrashItem,
+  queryNotifications,
+  readBody,
+  send,
+  sendJson,
+  touchMcpKeyUsage,
+});
 
 const server = http.createServer(async (req, res) => {
   try {
     const parsedUrl = new URL(req.url, 'http://localhost');
     const { pathname } = parsedUrl;
-    if (pathname === '/healthz') return send(res, 200, 'ok', { 'Content-Type': 'text/plain' });
+    if (pathname === '/healthz') {
+      if (parsedUrl.searchParams.get('detail') === '1') {
+        const mem = process.memoryUsage();
+        return sendJson(res, 200, {
+          ok: true,
+          storage: pgReady ? 'postgresql' : 'local-file',
+          tenants: Object.keys(store.tenants).length,
+          rssMb: Math.round((mem.rss / 1048576) * 10) / 10,
+          heapUsedMb: Math.round((mem.heapUsed / 1048576) * 10) / 10,
+          uptimeSec: Math.round(process.uptime()),
+        });
+      }
+      return send(res, 200, 'ok', { 'Content-Type': 'text/plain' });
+    }
 
     // Static assets selalu dapat diakses agar halaman Login in-app bisa dimuat
     if (req.method === 'GET' && assets[pathname]) return serveAsset(req, res, assets[pathname]);
     // Deep-link SPA routes (/timeline, /kanban, /card/:id, /<tenant>/timeline, /<tenant>/kanban, /<tenant>/card/:id)
-    if (req.method === 'GET' && !pathname.startsWith('/api/') && SPA_PATH_RE.test(pathname)) {
+    if (req.method === 'GET' && !pathname.startsWith('/api/') && pathname !== '/mcp' && SPA_PATH_RE.test(pathname)) {
       return serveAsset(req, res, assets['/']);
+    }
+
+    // Endpoint MCP Streamable HTTP (JSON-RPC 2.0)
+    if (pathname === '/mcp') {
+      if (req.method === 'OPTIONS') {
+        return send(res, 204, null, {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'POST, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, Mcp-Session-Id, MCP-Protocol-Version',
+          'Access-Control-Expose-Headers': 'Mcp-Session-Id',
+        });
+      }
+      if (pgConfigured && !pgReady) {
+        await initPostgres();
+      }
+      const auth = getAuthInfo(req);
+      if (!auth) {
+        const rlAnon = checkRateLimit('mcp-anon', clientIp(req), 30, 60000);
+        if (!rlAnon.allowed) {
+          return sendJson(res, 429, {
+            jsonrpc: '2.0', id: null,
+            error: { code: -32002, message: `Rate limit terlampaui. Coba lagi dalam ${rlAnon.retryAfterSec} detik.` },
+          }, { 'Retry-After': String(rlAnon.retryAfterSec) });
+        }
+        return sendJson(res, 401, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32001, message: 'Unauthorized: sertakan header Authorization: Bearer <MCP_API_KEY>' },
+        }, { 'WWW-Authenticate': 'Bearer realm="Project Board MCP"' });
+      }
+      if (req.method === 'POST') {
+        const rlKey = auth.key ? `key:${auth.key.id}` : `user:${auth.user}`;
+        const rl = checkRateLimit('mcp', rlKey, MCP_RATE_LIMIT, 60000);
+        if (!rl.allowed) {
+          return sendJson(res, 429, {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32002, message: `Rate limit MCP terlampaui (maks ${MCP_RATE_LIMIT}/menit). Coba lagi dalam ${rl.retryAfterSec} detik.` },
+          }, { 'Retry-After': String(rl.retryAfterSec) });
+        }
+      }
+      return await handleMcpRequest(req, res, auth);
     }
 
     // Endpoint Login & Logout
     if (pathname === '/api/login' && req.method === 'POST') {
+      const rlLogin = checkRateLimit('login', clientIp(req), LOGIN_RATE_LIMIT, 60000);
+      if (!rlLogin.allowed) {
+        return sendJson(res, 429, { error: `Terlalu banyak percobaan login. Coba lagi dalam ${rlLogin.retryAfterSec} detik.` }, {
+          'Retry-After': String(rlLogin.retryAfterSec),
+        });
+      }
       if (!/^application\/json/i.test(req.headers['content-type'] || '')) throw new HttpError(415, 'Content-Type harus application/json');
       const body = await readBody(req);
       const username = str(body.username, 60);
@@ -1470,6 +2500,7 @@ const server = http.createServer(async (req, res) => {
           password: '',
           role: validUser === 'admin' ? 'superadmin' : 'user',
           tenants: Object.keys(store.tenants),
+          mcpKeys: [],
         };
         saveMetaAndTenant(null);
       }
@@ -1477,23 +2508,29 @@ const server = http.createServer(async (req, res) => {
       const reqSlug = slugify(req.headers['x-tenant'] || parsedUrl.searchParams.get('tenant') || '');
       const chosen = (reqSlug && allowed.find((t) => t.slug === reqSlug)) || allowed[0];
       const token = signUser(validUser);
+      const secureFlag = isHttpsReq(req) ? '; Secure' : '';
       return sendJson(res, 200, stateWithMeta(validUser, chosen ? chosen.slug : 'main'), {
-        'Set-Cookie': `pb_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`,
+        'Set-Cookie': `pb_session=${token}; Path=/; HttpOnly; SameSite=Lax${secureFlag}; Max-Age=2592000`,
       });
     }
 
     if (pathname === '/api/logout' && req.method === 'POST') {
+      const secureFlag = isHttpsReq(req) ? '; Secure' : '';
       return sendJson(res, 200, { ok: true, authRequired: isAuthRequired() }, {
-        'Set-Cookie': 'pb_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0',
+        'Set-Cookie': `pb_session=; Path=/; HttpOnly; SameSite=Lax${secureFlag}; Max-Age=0`,
       });
     }
 
-    const user = getAuthUser(req);
-    if (!user) {
+    const auth = getAuthInfo(req);
+    if (!auth) {
       return sendJson(res, 401, {
         error: 'Butuh login',
         authRequired: true,
       });
+    }
+    const { user, authType, key: authKey } = auth;
+    if (authType === 'mcp-key' && authKey) {
+      touchMcpKeyUsage(authKey, authKey.label || 'API Key');
     }
 
     if (pathname.startsWith('/api/')) {
@@ -1504,14 +2541,24 @@ const server = http.createServer(async (req, res) => {
         if (r.method !== req.method) continue;
         const m = pathname.match(r.re);
         if (!m) continue;
-        applyRequestTenantContext(req, parsedUrl, user);
+        const targetTenant = resolveRequestTenant(req, parsedUrl, user);
+        const ctxObj = {
+          tenantSlug: targetTenant ? targetTenant.slug : '',
+          board: targetTenant ? targetTenant.board : null,
+          user,
+          via: authType === 'mcp-key' ? 'mcp' : 'web',
+          agent: authType === 'mcp-key' && authKey ? authKey.label : '',
+        };
         let body = {};
         if (req.method !== 'GET') {
           if (!/^application\/json/i.test(req.headers['content-type'] || '')) throw new HttpError(415, 'Content-Type harus application/json');
           body = await readBody(req);
           if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('Body harus berupa objek JSON');
         }
-        const out = await r.fn({ params: m.groups || {}, body, req, user });
+        const execRoute = () => reqCtx.run(ctxObj, () => r.fn({ params: m.groups || {}, body, req, user }));
+        const out = req.method !== 'GET' && ctxObj.tenantSlug
+          ? await withTenantLock(ctxObj.tenantSlug, execRoute)
+          : await execRoute();
         if (out && out.__send) return send(res, out.status, out.body, out.headers);
         return sendJson(res, 200, out);
       }
@@ -1538,9 +2585,10 @@ initPostgres().finally(() => {
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
     server.close(async () => {
+      try { await scheduleLocalSnapshot(true); } catch (_) { /* abaikan */ }
       if (pgPool) await pgPool.end().catch(() => {});
       process.exit(0);
     });
-    setTimeout(() => process.exit(0), 2000).unref();
+    setTimeout(() => process.exit(0), 2500).unref();
   });
 }

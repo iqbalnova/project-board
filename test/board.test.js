@@ -1,0 +1,387 @@
+'use strict';
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+
+const PORT = 34579;
+const BASE = `http://127.0.0.1:${PORT}`;
+const basic = (u, p) => 'Basic ' + Buffer.from(`${u}:${p}`).toString('base64');
+
+async function apiReq(method, urlPath, authHeader, body, extraHeaders = {}) {
+  const headers = { ...extraHeaders };
+  if (authHeader) headers.Authorization = authHeader;
+  if (method !== 'GET') headers['Content-Type'] = 'application/json';
+  const res = await fetch(`${BASE}${urlPath}`, {
+    method,
+    headers,
+    body: method !== 'GET' ? JSON.stringify(body ?? {}) : undefined,
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (_) { data = text; }
+  return { status: res.status, headers: res.headers, data };
+}
+
+async function mcpReq(bearer, payload, sessionId) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (bearer) headers.Authorization = `Bearer ${bearer}`;
+  if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+  const res = await fetch(`${BASE}/mcp`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const text = await res.text();
+  return {
+    status: res.status,
+    sessionId: res.headers.get('mcp-session-id'),
+    data: text ? JSON.parse(text) : null,
+  };
+}
+
+describe('Project Board — Security, Backlog, Soft-Delete, MCP & Concurrency', () => {
+  let tmpDir;
+  let child;
+
+  before(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-suite-'));
+    child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+      env: {
+        ...process.env,
+        PORT: String(PORT),
+        DATA_DIR: tmpDir,
+        DATABASE_URL: '',
+        DB_HOST: '',
+        SUPER_ADMIN_USER: 'admin',
+        SUPER_ADMIN_PASSWORD: 'admin-secret',
+        APP_USERS: 'dev1:devpass123,dev2:devpass456',
+        LOGIN_RATE_LIMIT: '5',
+        MCP_RATE_LIMIT: '120',
+        ALLOW_HTTP_WEBHOOK_TEST: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    for (let i = 0; i < 40; i++) {
+      try {
+        const r = await fetch(`${BASE}/healthz`);
+        if (r.ok) return;
+      } catch (_) { /* wait */ }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error('Server gagal start dalam waktu tunggu');
+  });
+
+  after(async () => {
+    if (child && child.exitCode === null) {
+      await new Promise((resolve) => {
+        child.once('exit', resolve);
+        child.kill('SIGTERM');
+        setTimeout(() => { try { child.kill('SIGKILL'); } catch (_) {} resolve(); }, 3000).unref();
+      });
+    }
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('healthz plain & detail memory metrics work', async () => {
+    const plain = await fetch(`${BASE}/healthz`);
+    assert.equal(plain.status, 200);
+    assert.equal(await plain.text(), 'ok');
+
+    const det = await apiReq('GET', '/healthz?detail=1');
+    assert.equal(det.status, 200);
+    assert.equal(det.data.ok, true);
+    assert.equal(typeof det.data.rssMb, 'number');
+    assert.equal(typeof det.data.heapUsedMb, 'number');
+  });
+
+  it('hashes user passwords with scrypt (no plaintext on disk) & supports password change', async () => {
+    const loginOk = await apiReq('POST', '/api/login', null, { username: 'dev1', password: 'devpass123' });
+    assert.equal(loginOk.status, 200);
+    assert.equal(loginOk.data.me.user, 'dev1');
+
+    const chg = await apiReq('POST', '/api/auth/password', basic('dev1', 'devpass123'), {
+      currentPassword: 'devpass123',
+      newPassword: 'newdevpass999',
+    });
+    assert.equal(chg.status, 200);
+
+    const disk = JSON.parse(fs.readFileSync(path.join(tmpDir, 'multi_db.json'), 'utf8'));
+    assert.ok(disk.users.dev1.password.startsWith('scrypt$'));
+    assert.ok(!JSON.stringify(disk).includes('newdevpass999'));
+    assert.ok(!JSON.stringify(disk).includes('admin-secret'));
+
+    const oldFail = await apiReq('GET', '/api/state', basic('dev1', 'devpass123'));
+    assert.equal(oldFail.status, 401);
+    const newOk = await apiReq('GET', '/api/state', basic('dev1', 'newdevpass999'));
+    assert.equal(newOk.status, 200);
+  });
+
+  it('enforces Backlog rules on locked phases and optimistic locking', async () => {
+    const adminAuth = basic('admin', 'admin-secret');
+    const st = await apiReq('GET', '/api/state', adminAuth);
+    const phaseId = st.data.phases[0].id;
+
+    const b1 = await apiReq('POST', '/api/tasks', adminAuth, { phaseId, title: 'Ide Fitur A', status: 'backlog' });
+    assert.equal(b1.status, 200);
+    const t1 = await apiReq('POST', '/api/tasks', adminAuth, { phaseId, title: 'Scope Utama 1', status: 'todo' });
+    assert.equal(t1.status, 200);
+    const task = t1.data.tasks.find((x) => x.title === 'Scope Utama 1');
+
+    // Lock phase: baselineCount ignores backlog
+    const lk = await apiReq('POST', `/api/phases/${phaseId}/lock`, adminAuth, { locked: true });
+    assert.equal(lk.data.phases[0].baselineCount, 1);
+
+    // Locked phase blocks todo (409), allows backlog (200)
+    const blocked = await apiReq('POST', '/api/tasks', adminAuth, { phaseId, title: 'Scope Bocor', status: 'todo' });
+    assert.equal(blocked.status, 409);
+    const ideaAllowed = await apiReq('POST', '/api/tasks', adminAuth, { phaseId, title: 'Ide Saat Locked', status: 'backlog' });
+    assert.equal(ideaAllowed.status, 200);
+
+    // Optimistic locking prevents stale overwrite
+    const stale = await apiReq('PATCH', `/api/tasks/${task.id}`, adminAuth, {
+      desc: 'stale edit',
+      expectedUpdatedAt: '2020-01-01T00:00:00.000Z',
+    });
+    assert.equal(stale.status, 409);
+
+    const fresh = await apiReq('PATCH', `/api/tasks/${task.id}`, adminAuth, {
+      desc: 'fresh edit',
+      expectedUpdatedAt: task.updatedAt,
+    });
+    assert.equal(fresh.status, 200);
+
+    // Unlock for further tests
+    await apiReq('POST', `/api/phases/${phaseId}/lock`, adminAuth, { locked: false });
+  });
+
+  it('soft-deletes tasks & phases into Trash and restores them cleanly', async () => {
+    const adminAuth = basic('admin', 'admin-secret');
+    const pNew = await apiReq('POST', '/api/phases', adminAuth, {
+      name: 'Phase Temp',
+      start: '2026-12-20',
+      end: '2026-12-28',
+      status: 'planned',
+    });
+    const phaseTemp = pNew.data.phases.find((p) => p.name === 'Phase Temp');
+    const tAdd = await apiReq('POST', '/api/tasks', adminAuth, { phaseId: phaseTemp.id, title: 'Task Di Phase Temp' });
+    assert.equal(tAdd.status, 200);
+
+    // Delete phase -> lands in Trash with its task
+    const delPh = await apiReq('DELETE', `/api/phases/${phaseTemp.id}`, adminAuth);
+    assert.equal(delPh.status, 200);
+    assert.ok(delPh.data.trashCount >= 1);
+    assert.ok(!delPh.data.phases.some((p) => p.id === phaseTemp.id));
+
+    const tr = await apiReq('GET', '/api/trash', adminAuth);
+    const phTrash = tr.data.items.find((x) => x.type === 'phase' && x.item.id === phaseTemp.id);
+    assert.ok(phTrash);
+    assert.equal(phTrash.tasks.length, 1);
+
+    // Restore phase -> brings back phase AND its task
+    const rest = await apiReq('POST', `/api/trash/${phTrash.id}/restore`, adminAuth, {});
+    assert.equal(rest.status, 200);
+    assert.ok(rest.data.phases.some((p) => p.name === 'Phase Temp'));
+    assert.ok(rest.data.tasks.some((t) => t.title === 'Task Di Phase Temp'));
+  });
+
+  it('supports full MCP workflow, tenant isolation, idempotency, trash restore, concurrency, and key revocation', async () => {
+    const adminAuth = basic('admin', 'admin-secret');
+    const dev2Auth = basic('dev2', 'devpass456');
+
+    // Create second tenant not assigned to dev2
+    const t2 = await apiReq('POST', '/api/admin/tenants', adminAuth, { name: 'Internal Secret', members: [] });
+    assert.equal(t2.status, 200);
+
+    // Create personal MCP keys
+    const dev2KeyRes = await apiReq('POST', '/api/auth/mcp-keys', dev2Auth, { label: 'Antigravity Dev2' });
+    assert.equal(dev2KeyRes.status, 200);
+    const dev2Key = dev2KeyRes.data.key;
+    const dev2KeyId = dev2KeyRes.data.item.id;
+
+    const adminKeyRes = await apiReq('POST', '/api/auth/mcp-keys', adminAuth, { label: 'Cursor Admin' });
+    const adminKey = adminKeyRes.data.key;
+
+    // Unauthenticated MCP -> 401
+    const unauth = await mcpReq(null, { jsonrpc: '2.0', id: 1, method: 'ping' });
+    assert.equal(unauth.status, 401);
+
+    // Initialize + tools/list (22 tools)
+    const init = await mcpReq(dev2Key, {
+      jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: { protocolVersion: '2025-03-26', clientInfo: { name: 'Antigravity', version: '1.0' } },
+    });
+    assert.equal(init.status, 200);
+    assert.ok(init.sessionId);
+    const sid = init.sessionId;
+
+    const nInit = await mcpReq(dev2Key, { jsonrpc: '2.0', method: 'notifications/initialized' }, sid);
+    assert.equal(nInit.status, 202);
+
+    const tools = await mcpReq(dev2Key, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, sid);
+    assert.equal(tools.data.result.tools.length, 22);
+
+    // Tenant isolation
+    const projs = JSON.parse((await mcpReq(dev2Key, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_projects', arguments: {} } }, sid)).data.result.content[0].text);
+    assert.deepEqual(projs.projects.map((p) => p.slug), ['main']);
+
+    const denied = await mcpReq(dev2Key, { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_project_summary', arguments: { project: 'internal-secret' } } }, sid);
+    assert.equal(denied.data.result.isError, true);
+
+    // Idempotency dedup on create_task + add_comment
+    const mainSum = JSON.parse((await mcpReq(dev2Key, { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'get_project_summary', arguments: { project: 'main' } } }, sid)).data.result.content[0].text);
+    const mainPhaseId = mainSum.phases[0].id;
+
+    const c1 = JSON.parse((await mcpReq(dev2Key, { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'create_task', arguments: { project: 'main', phaseId: mainPhaseId, title: 'Idempotent Task' } } }, sid)).data.result.content[0].text);
+    const c2 = JSON.parse((await mcpReq(dev2Key, { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'create_task', arguments: { project: 'main', phaseId: mainPhaseId, title: 'Idempotent Task' } } }, sid)).data.result.content[0].text);
+    assert.equal(c1.task.id, c2.task.id);
+    assert.equal(c2.deduplicated, true);
+    assert.equal(c1.task.createdVia, 'mcp');
+
+    // Soft delete & restore via MCP tools
+    const delMcp = JSON.parse((await mcpReq(dev2Key, { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'delete_task', arguments: { project: 'main', taskId: c1.task.id } } }, sid)).data.result.content[0].text);
+    assert.equal(delMcp.recoverableViaTrash, true);
+
+    const trashList = JSON.parse((await mcpReq(dev2Key, { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'list_trash', arguments: { project: 'main' } } }, sid)).data.result.content[0].text);
+    const deletedEntry = trashList.items.find((x) => x.title === 'Idempotent Task');
+    assert.ok(deletedEntry && deletedEntry.deletedVia === 'mcp');
+
+    const restored = JSON.parse((await mcpReq(dev2Key, { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'restore_trash', arguments: { project: 'main', trashId: deletedEntry.trashId } } }, sid)).data.result.content[0].text);
+    assert.equal(restored.ok, true);
+    assert.equal(restored.restoredType, 'task');
+
+    // Concurrent writes across two tenants
+    const secSum = JSON.parse((await mcpReq(adminKey, { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'get_project_summary', arguments: { project: 'internal-secret' } } })).data.result.content[0].text);
+    const secPhaseId = secSum.phases[0].id;
+    await Promise.all([
+      mcpReq(dev2Key, { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'create_task', arguments: { project: 'main', phaseId: mainPhaseId, title: 'Parallel Main Task', status: 'backlog' } } }, sid),
+      mcpReq(adminKey, { jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'create_task', arguments: { project: 'internal-secret', phaseId: secPhaseId, title: 'Parallel Secret Task', status: 'todo' } } }),
+    ]);
+    const mainList = JSON.parse((await mcpReq(dev2Key, { jsonrpc: '2.0', id: 14, method: 'tools/call', params: { name: 'list_tasks', arguments: { project: 'main' } } }, sid)).data.result.content[0].text);
+    const secList = JSON.parse((await mcpReq(adminKey, { jsonrpc: '2.0', id: 15, method: 'tools/call', params: { name: 'list_tasks', arguments: { project: 'internal-secret' } } })).data.result.content[0].text);
+    assert.ok(mainList.tasks.some((t) => t.title === 'Parallel Main Task') && !mainList.tasks.some((t) => t.title === 'Parallel Secret Task'));
+    assert.ok(secList.tasks.some((t) => t.title === 'Parallel Secret Task') && !secList.tasks.some((t) => t.title === 'Parallel Main Task'));
+
+    // Revoke key -> 401
+    const rev = await apiReq('DELETE', `/api/auth/mcp-keys/${dev2KeyId}`, dev2Auth);
+    assert.equal(rev.status, 200);
+    const afterRev = await mcpReq(dev2Key, { jsonrpc: '2.0', id: 16, method: 'ping' }, sid);
+    assert.equal(afterRev.status, 401);
+  });
+
+  it('returns structured Notion-style notification fields and filters by kind', async () => {
+    const adminAuth = basic('admin', 'admin-secret');
+    const st = await apiReq('GET', '/api/state', adminAuth);
+    const phaseId = st.data.phases[0].id;
+    const tRes = await apiReq('POST', '/api/tasks', adminAuth, { phaseId, title: 'Notif Target Card', status: 'todo' });
+    const card = tRes.data.tasks.find((x) => x.title === 'Notif Target Card');
+
+    await apiReq('POST', `/api/tasks/${card.id}/comments`, adminAuth, { text: 'Cek staging sebelum rilis' });
+    await apiReq('POST', `/api/tasks/${card.id}/blockers`, adminAuth, { text: 'Menunggu approval infra' });
+    await apiReq('POST', `/api/tasks/${card.id}/move`, adminAuth, { status: 'doing' });
+
+    const commentsOnly = await apiReq('GET', '/api/notifications?scope=project&kind=comment', adminAuth);
+    assert.equal(commentsOnly.status, 200);
+    const cItem = commentsOnly.data.items.find((x) => x.target === 'Notif Target Card');
+    assert.ok(cItem);
+    assert.equal(cItem.kind, 'comment');
+    assert.equal(cItem.action, 'mengomentari');
+    assert.equal(cItem.detail, 'Cek staging sebelum rilis');
+    assert.equal(cItem.by, 'admin');
+
+    const blockersOnly = await apiReq('GET', '/api/notifications?scope=project&kind=blocker', adminAuth);
+    const bItem = blockersOnly.data.items.find((x) => x.target === 'Notif Target Card');
+    assert.ok(bItem);
+    assert.equal(bItem.kind, 'blocker');
+    assert.equal(bItem.detail, 'Menunggu approval infra');
+
+    const statusOnly = await apiReq('GET', '/api/notifications?scope=project&kind=status', adminAuth);
+    const sItem = statusOnly.data.items.find((x) => x.target === 'Notif Target Card' && x.kind === 'status');
+    assert.ok(sItem);
+    assert.equal(sItem.toStatus, 'doing');
+    assert.equal(sItem.taskStatus, 'doing');
+  });
+
+  it('sends Teams Workflows Adaptive Cards for configured events, blocks SSRF URLs, and hides webhook URL from regular users', async () => {
+    const adminAuth = basic('admin', 'admin-secret');
+    const dev2Auth = basic('dev2', 'devpass456');
+
+    // SSRF / non-HTTPS check
+    const badHttp = await apiReq('PATCH', '/api/admin/tenants/main', adminAuth, {
+      teamsWebhook: { enabled: true, url: 'http://example.com/hook', events: ['blocker'] },
+    });
+    assert.equal(badHttp.status, 400);
+    const badMeta = await apiReq('PATCH', '/api/admin/tenants/main', adminAuth, {
+      teamsWebhook: { enabled: true, url: 'https://169.254.169.254/latest/meta-data', events: ['blocker'] },
+    });
+    assert.equal(badMeta.status, 400);
+
+    // Local mock Teams webhook receiver
+    const received = [];
+    const mockServer = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(202, { 'Content-Type': 'text/plain' });
+        res.end('Accepted');
+      });
+    });
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const hookPort = mockServer.address().port;
+    const hookUrl = `http://127.0.0.1:${hookPort}/teams-workflow`;
+
+    try {
+      // Test endpoint directly
+      const testRes = await apiReq('POST', '/api/admin/tenants/main/test-teams', adminAuth, {
+        url: hookUrl,
+        publicUrl: 'https://board.kantor.test',
+      });
+      assert.equal(testRes.status, 200);
+      assert.equal(received.length, 1);
+      assert.equal(received[0].type, 'message');
+      assert.equal(received[0].attachments[0].contentType, 'application/vnd.microsoft.card.adaptive');
+      assert.equal(received[0].attachments[0].content.actions[0].url, 'https://board.kantor.test/main/kanban');
+
+      // Save webhook on project (only blocker + comment)
+      const saveCfg = await apiReq('PATCH', '/api/admin/tenants/main', adminAuth, {
+        teamsWebhook: { enabled: true, url: hookUrl, events: ['blocker', 'comment'], publicUrl: 'https://board.kantor.test' },
+      });
+      assert.equal(saveCfg.status, 200);
+
+      // Regular user state does NOT leak raw webhook URL
+      const devState = await apiReq('GET', '/api/state', dev2Auth);
+      assert.equal(devState.data.teamsWebhookEnabled, true);
+      assert.equal(devState.data.teamsWebhook, undefined);
+
+      // Trigger blocker -> should dispatch Adaptive Card automatically
+      const phaseId = devState.data.phases[0].id;
+      const tRes = await apiReq('POST', '/api/tasks', adminAuth, { phaseId, title: 'Teams Alert Card', status: 'todo' });
+      const card = tRes.data.tasks.find((x) => x.title === 'Teams Alert Card');
+      await apiReq('POST', `/api/tasks/${card.id}/blockers`, adminAuth, { text: 'Server staging down' });
+      // Status move is NOT in events -> should NOT fire
+      await apiReq('POST', `/api/tasks/${card.id}/move`, adminAuth, { status: 'review' });
+
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(received.length, 2);
+      const blkCard = received[1].attachments[0].content;
+      assert.ok(JSON.stringify(blkCard.body).includes('Teams Alert Card'));
+      assert.ok(JSON.stringify(blkCard.body).includes('Server staging down'));
+      assert.equal(blkCard.actions[0].url, `https://board.kantor.test/main/card/${card.id}`);
+    } finally {
+      await new Promise((resolve) => mockServer.close(resolve));
+    }
+  });
+
+  it('rate limits brute-force login attempts with 429', async () => {
+    let hit429 = false;
+    for (let i = 0; i < 8; i++) {
+      const r = await apiReq('POST', '/api/login', null, { username: 'admin', password: 'wrong' }, { 'X-Forwarded-For': '10.99.0.1' });
+      if (r.status === 429) { hit429 = true; break; }
+    }
+    assert.equal(hit429, true);
+  });
+});
