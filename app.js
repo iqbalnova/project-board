@@ -526,22 +526,27 @@
 
   function showNotifBanner(logItem, count = 1) {
     if (!ui.notifEnabled || !logItem) return;
-    playNotifChime();
+    const stack = document.getElementById('notif-stack');
+    const taskIdKey = logItem.taskId || '';
+    const existingCard = stack && taskIdKey
+      ? stack.querySelector(`.notif-card[data-task-id="${CSS.escape(taskIdKey)}"]`)
+      : null;
+    if (!existingCard) playNotifChime();
     const task = logItem.taskId ? S.tasks.find((x) => x.id === logItem.taskId) : null;
     const actor = logItem.by || 'Tim';
     const action = logItem.action || 'memperbarui';
     const target = logItem.target || (task ? task.title : '');
     const detail = logItem.detail || '';
 
-    // 1. Browser Desktop Notification (jika diizinkan)
-    if ('Notification' in window && Notification.permission === 'granted') {
+    // 1. Browser Desktop Notification (jika diizinkan, di-coalesce lewat tag per task)
+    if ('Notification' in window && Notification.permission === 'granted' && !existingCard) {
       try {
         const bodyTxt = target
           ? `${actor} ${action} "${target}"${detail ? ` — ${detail}` : ''}`
           : logItem.text;
         const n = new Notification(
           count > 1 ? `Project Board (${count} update baru)` : `Project Board · ${actor}`,
-          { body: bodyTxt, tag: 'pb-live-notif' },
+          { body: bodyTxt, tag: taskIdKey ? `pb-task-${taskIdKey}` : 'pb-live-notif' },
         );
         n.onclick = () => {
           window.focus();
@@ -552,11 +557,11 @@
       } catch (_) { /* abaikan */ }
     }
 
-    // 2. Notion-style In-App Floating Notification Card
-    const stack = document.getElementById('notif-stack');
+    // 2. Notion-style In-App Floating Notification Card (replace card untuk task yang sama agar tidak spam)
     if (!stack) return;
     const card = h('div', {
       class: 'notif-card' + (task ? ' is-clickable' : '') + (logItem.kind === 'blocker' ? ' is-blocker' : ''),
+      dataset: taskIdKey ? { taskId: taskIdKey } : null,
       onclick: (e) => {
         if (e.target.closest('.notif-close')) return;
         if (task) openTaskDrawer(task);
@@ -587,7 +592,8 @@
           count > 1 && h('span', { class: 'muted' }, `+${count - 1} update lainnya`),
           h('span', { class: 'notif-action' }, task ? `Buka card #${task.id} →` : 'Buka Inbox →')))));
 
-    stack.prepend(card);
+    if (existingCard) existingCard.replaceWith(card);
+    else stack.prepend(card);
     while (stack.children.length > 3) stack.lastElementChild.remove();
     setTimeout(() => { if (card.parentNode) card.remove(); }, 8000);
   }
@@ -1502,8 +1508,14 @@
           h('span', { class: 'cmt-pending-name' }, att.name),
           h('button', {
             type: 'button',
-            title: 'Hapus lampiran',
-            onclick: () => { pendingAtts.splice(idx, 1); renderPendingAtts(); },
+            title: 'Hapus lampiran dari draft & storage',
+            onclick: () => {
+              const removed = pendingAtts.splice(idx, 1)[0];
+              renderPendingAtts();
+              if (removed && removed.url && removed.url.startsWith('/api/files/')) {
+                fetch(removed.url, { method: 'DELETE' }).catch(() => {});
+              }
+            },
           }, '×'))),
       );
     }
@@ -4164,10 +4176,15 @@
           if (nextState.log && nextState.log[0]) ui.lastSeenLogTs = nextState.log[0].ts;
           S = nextState;
 
-          if (newLogs.length > 0) {
-            ui.unreadLogs += newLogs.length;
+          const meUser = (nextState.me && nextState.me.user) || (S.me && S.me.user) || '';
+          const externalLogs = newLogs.filter((l) => !(l.by && l.by === meUser && !l.via));
+          if (externalLogs.length > 0) {
+            ui.unreadLogs += externalLogs.length;
             updateLogBadge();
-            showNotifBanner(r.latestLog || newLogs[0], newLogs.length);
+            const top = r.latestLog && !(r.latestLog.by === meUser && !r.latestLog.via)
+              ? r.latestLog
+              : externalLogs[0];
+            showNotifBanner(top, externalLogs.length);
           }
 
           const a = document.activeElement;

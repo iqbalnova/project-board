@@ -62,6 +62,7 @@ describe('Project Board — Security, Backlog, Soft-Delete, MCP & Concurrency', 
         LOGIN_RATE_LIMIT: '5',
         MCP_RATE_LIMIT: '120',
         ALLOW_HTTP_WEBHOOK_TEST: '1',
+        DETAIL_DEBOUNCE_MS: '600',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -589,6 +590,128 @@ describe('Project Board — Security, Backlog, Soft-Delete, MCP & Concurrency', 
     } finally {
       await new Promise((resolve) => mockS3.close(resolve));
     }
+  });
+
+  it('coalesces rapid ticket detail updates into 1 activity log entry and 1 debounced Teams notification', async () => {
+    const adminAuth = basic('admin', 'admin-secret');
+    const received = [];
+    const mockServer = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(202, { 'Content-Type': 'text/plain' });
+        res.end('Accepted');
+      });
+    });
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const hookUrl = `http://127.0.0.1:${mockServer.address().port}/teams-detail`;
+
+    try {
+      await apiReq('PATCH', '/api/admin/tenants/main', adminAuth, {
+        teamsWebhook: { enabled: true, url: hookUrl, events: ['task'], debounceSec: 1, publicUrl: 'https://board.kantor.test' },
+      });
+      const st = await apiReq('GET', '/api/state', adminAuth);
+      const phaseId = st.data.phases[0].id;
+      const created = await apiReq('POST', '/api/tasks', adminAuth, { phaseId, title: 'Detail Debounce Card', status: 'todo' });
+      const card = created.data.tasks.find((t) => t.title === 'Detail Debounce Card');
+      await new Promise((r) => setTimeout(r, 120));
+      const beforeCount = received.length;
+
+      // Rapid successive edits to desc (3x), due, and links
+      await apiReq('PATCH', `/api/tasks/${card.id}`, adminAuth, { desc: '<p>Draft 1</p>' });
+      await apiReq('PATCH', `/api/tasks/${card.id}`, adminAuth, { desc: '<p>Draft 1 + paragraf 2</p>' });
+      await apiReq('PATCH', `/api/tasks/${card.id}`, adminAuth, { due: '2026-12-31' });
+      await apiReq('PATCH', `/api/tasks/${card.id}`, adminAuth, { links: [{ title: 'Figma', url: 'https://figma.com/file/123' }] });
+      const finalPatch = await apiReq('PATCH', `/api/tasks/${card.id}`, adminAuth, { desc: '<p>Draft final</p>' });
+
+      // Activity log coalesced into 1 single entry for this task
+      const detailLogs = finalPatch.data.log.filter((l) => l.taskId === card.id && l.coalesceKey === 'task_detail');
+      assert.equal(detailLogs.length, 1, '5 rapid detail edits must coalesce into 1 log entry');
+      assert.ok(detailLogs[0].text.includes('Deskripsi') && detailLogs[0].text.includes('Deadline') && detailLogs[0].text.includes('Link Doksli'));
+
+      // Before debounce window expires: 0 new Teams cards yet
+      assert.equal(received.length, beforeCount);
+
+      // After debounce window (600ms): exactly 1 coalesced Teams Adaptive Card
+      await new Promise((r) => setTimeout(r, 850));
+      assert.equal(received.length, beforeCount + 1, '5 rapid detail edits must produce exactly 1 Teams card');
+      const bodyStr = JSON.stringify(received[received.length - 1].attachments[0].content.body);
+      assert.ok(bodyStr.includes('Detail Debounce Card'));
+      assert.ok(bodyStr.includes('Deskripsi') && bodyStr.includes('Deadline'));
+    } finally {
+      await apiReq('PATCH', '/api/admin/tenants/main', adminAuth, {
+        teamsWebhook: { enabled: false, url: '', events: ['blocker', 'comment', 'cr', 'status'] },
+      });
+      await new Promise((resolve) => mockServer.close(resolve));
+    }
+  });
+
+  it('deletes removed images/files from storage on desc edit, comment delete, trash purge, and DELETE /api/files while preserving resize width', async () => {
+    const adminAuth = basic('admin', 'admin-secret');
+    const fakeWebp = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBP'), Buffer.from('VP8 ')]);
+    const uploadImg = async (name) => {
+      const r = await fetch(`${BASE}/api/uploads`, {
+        method: 'POST',
+        headers: { Authorization: adminAuth, 'X-Tenant': 'main', 'Content-Type': 'image/webp', 'X-Filename': name },
+        body: fakeWebp,
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+
+    const st = await apiReq('GET', '/api/state', adminAuth);
+    const phaseId = st.data.phases[0].id;
+    const tCreate = await apiReq('POST', '/api/tasks', adminAuth, { phaseId, title: 'Media Cleanup Card', status: 'todo' });
+    const card = tCreate.data.tasks.find((t) => t.title === 'Media Cleanup Card');
+
+    // 1. Upload image into desc with Notion resize width + dangerous style stripped
+    const img1 = await uploadImg('shot-desc.webp');
+    const resizedHtml = `<figure class="ne-figure" data-width="42" style="width: 42%"><img src="${img1.url}" alt="shot"><figcaption style="background:url(javascript:alert(1))">Cap</figcaption></figure>`;
+    const p1 = await apiReq('PATCH', `/api/tasks/${card.id}`, adminAuth, { desc: resizedHtml });
+    const savedDesc = p1.data.tasks.find((t) => t.id === card.id).desc;
+    assert.ok(savedDesc.includes('data-width="42"'));
+    assert.ok(savedDesc.includes('style="width: 42%"'));
+    assert.ok(!savedDesc.includes('javascript:alert'));
+
+    // Removing image from desc deletes it from storage immediately
+    await apiReq('PATCH', `/api/tasks/${card.id}`, adminAuth, { desc: '<p>Gambar dihapus</p>' });
+    const afterDescDel = await fetch(`${BASE}${img1.url}`, { headers: { Authorization: adminAuth } });
+    assert.equal(afterDescDel.status, 404, 'Image removed from desc must be deleted from storage');
+
+    // 2. Deleting a comment deletes its attached image from storage
+    const img2 = await uploadImg('shot-comment.webp');
+    const cRes = await apiReq('POST', `/api/tasks/${card.id}/comments`, adminAuth, {
+      text: 'Lampiran screenshot',
+      attachments: [{ id: img2.id, url: img2.url, name: img2.name, mime: img2.mime, size: img2.size, isImage: true }],
+    });
+    const cId = cRes.data.tasks.find((t) => t.id === card.id).comments[0].id;
+    await apiReq('DELETE', `/api/tasks/${card.id}/comments/${cId}`, adminAuth, {});
+    const afterCmtDel = await fetch(`${BASE}${img2.url}`, { headers: { Authorization: adminAuth } });
+    assert.equal(afterCmtDel.status, 404, 'Image on deleted comment must be deleted from storage');
+
+    // 3. Soft-delete keeps image in Trash, permanent purge deletes it from storage
+    const img3 = await uploadImg('shot-trash.webp');
+    await apiReq('PATCH', `/api/tasks/${card.id}`, adminAuth, { desc: `<figure class="ne-figure" data-width="55" style="width: 55%"><img src="${img3.url}"></figure>` });
+    await apiReq('DELETE', `/api/tasks/${card.id}`, adminAuth, {});
+    const whileInTrash = await fetch(`${BASE}${img3.url}`, { headers: { Authorization: adminAuth } });
+    assert.equal(whileInTrash.status, 200, 'Image should remain available while task is recoverable in Trash');
+
+    const trashRes = await apiReq('GET', '/api/trash', adminAuth);
+    const trashEntry = trashRes.data.items.find((x) => x.item && x.item.id === card.id);
+    assert.ok(trashEntry);
+    await apiReq('DELETE', `/api/trash/${trashEntry.id}`, adminAuth, {});
+    const afterPurge = await fetch(`${BASE}${img3.url}`, { headers: { Authorization: adminAuth } });
+    assert.equal(afterPurge.status, 404, 'Image must be deleted from storage when task is permanently purged from Trash');
+
+    // 4. Direct DELETE /api/files/:tenant/:file removes cancelled draft upload
+    const img4 = await uploadImg('shot-draft.webp');
+    const delDraft = await fetch(`${BASE}${img4.url}`, { method: 'DELETE', headers: { Authorization: adminAuth } });
+    assert.equal(delDraft.status, 200);
+    const delDraftData = await delDraft.json();
+    assert.equal(delDraftData.deleted, true);
+    const afterDraftDel = await fetch(`${BASE}${img4.url}`, { headers: { Authorization: adminAuth } });
+    assert.equal(afterDraftDel.status, 404);
   });
 
   it('rate limits brute-force login attempts with 429', async () => {

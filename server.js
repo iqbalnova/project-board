@@ -150,7 +150,76 @@ function sanitizeRichDesc(v) {
   s = s.replace(/<\s*(script|iframe|object|embed|style|svg|math|form|meta|link|base)\b[^>]*\/?>/gi, '');
   s = s.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
   s = s.replace(/(href|src)\s*=\s*(["'])\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"']*\2/gi, '$1=$2#$2');
+  // Izinkan hanya style width aman (mis. hasil resize gambar ala Notion), buang style berbahaya lain
+  s = s.replace(/\s+style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (_, d1, d2) => {
+    const raw = (d1 !== undefined ? d1 : d2) || '';
+    const wm = raw.match(/^\s*width\s*:\s*(\d{1,4}(?:\.\d+)?(?:%|px))\s*;?\s*$/i);
+    return wm ? ` style="width: ${wm[1]}"` : '';
+  });
   return s;
+}
+
+function extractTenantMediaKeys(htmlOrText, attachments, tenantSlug) {
+  const keys = new Set();
+  if (!tenantSlug) return keys;
+  const escaped = tenantSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`/api/files/${escaped}/([a-zA-Z0-9._-]{4,120})`, 'g');
+  const scan = (strVal) => {
+    if (typeof strVal !== 'string' || !strVal) return;
+    let m;
+    re.lastIndex = 0;
+    while ((m = re.exec(strVal)) !== null) {
+      keys.add(`boards/${tenantSlug}/${m[1]}`);
+    }
+  };
+  scan(htmlOrText);
+  if (Array.isArray(attachments)) {
+    for (const a of attachments) {
+      if (a && typeof a.url === 'string') scan(a.url);
+    }
+  }
+  return keys;
+}
+
+function collectTaskMediaKeys(t, tenantSlug, out = new Set()) {
+  if (!t || !tenantSlug) return out;
+  for (const k of extractTenantMediaKeys(t.desc, null, tenantSlug)) out.add(k);
+  if (Array.isArray(t.comments)) {
+    for (const c of t.comments) {
+      for (const k of extractTenantMediaKeys(c && c.text, c && c.attachments, tenantSlug)) out.add(k);
+    }
+  }
+  return out;
+}
+
+function collectBoardMediaKeys(board, tenantSlug) {
+  const out = new Set();
+  if (!board || !tenantSlug) return out;
+  for (const t of (board.tasks || [])) collectTaskMediaKeys(t, tenantSlug, out);
+  for (const tr of (board.trash || [])) {
+    if (!tr) continue;
+    if (tr.type === 'task' && tr.item) collectTaskMediaKeys(tr.item, tenantSlug, out);
+    if (tr.type === 'phase' && Array.isArray(tr.tasks)) {
+      for (const t of tr.tasks) collectTaskMediaKeys(t, tenantSlug, out);
+    }
+  }
+  return out;
+}
+
+async function cleanupUnreferencedMedia(board, tenantSlug, candidateKeys) {
+  if (!candidateKeys || !candidateKeys.size || !tenantSlug) return 0;
+  const stillUsed = collectBoardMediaKeys(board, tenantSlug);
+  let deleted = 0;
+  for (const key of candidateKeys) {
+    if (stillUsed.has(key)) continue;
+    try {
+      await mediaStore.deleteObject(key);
+      deleted++;
+    } catch (e) {
+      console.error(`[Media Cleanup] Gagal menghapus ${key}:`, e.message);
+    }
+  }
+  return deleted;
 }
 
 function normalizeAttachments(raw) {
@@ -393,6 +462,8 @@ function normalize(d) {
       agent: str(l.agent, 60),
       taskId: typeof l.taskId === 'string' ? l.taskId : null,
       assignees: Array.isArray(l.assignees) ? l.assignees.map((x) => str(x, 60)).filter(Boolean) : [],
+      ...(typeof l.coalesceKey === 'string' && l.coalesceKey ? { coalesceKey: str(l.coalesceKey, 40) } : {}),
+      ...(Array.isArray(l.fields) && l.fields.length ? { fields: l.fields.map((x) => str(x, 40)).filter(Boolean) } : {}),
     }));
   const projectDesc = str(d.projectDesc, 2000);
   const projectLinks = Array.isArray(d.projectLinks)
@@ -1074,6 +1145,9 @@ async function postToTeamsWebhook(url, payload) {
 }
 
 const teamsStatusTimers = new Map();
+const teamsDetailTimers = new Map();
+const DETAIL_LOG_COALESCE_MS = 5 * 60 * 1000; // Gabungkan edit detail card yang sama oleh user yang sama dalam 5 menit jadi 1 log
+const DEFAULT_DETAIL_DEBOUNCE_SEC = 20;
 
 function shouldNotifyStatusColumn(cfg, statusId) {
   if (!statusId) return false;
@@ -1103,7 +1177,7 @@ function sendTeamsCardNow(tenantSlug, cfg, logEntry, parsed, task) {
   });
 }
 
-function dispatchTeamsNotification(tenantSlug, logEntry, task, prevStatus = '') {
+function dispatchTeamsNotification(tenantSlug, logEntry, task, prevStatus = '', meta = null) {
   const tenant = store.tenants[tenantSlug];
   if (!tenant || !tenant.board) return;
   const cfg = tenant.board.teamsWebhook;
@@ -1111,6 +1185,47 @@ function dispatchTeamsNotification(tenantSlug, logEntry, task, prevStatus = '') 
   const parsed = parseLogEntry(logEntry, task, tenant.board);
   const allowedEvents = Array.isArray(cfg.events) ? cfg.events : DEFAULT_TEAMS_EVENTS;
   if (!allowedEvents.includes(parsed.kind)) return;
+
+  if (meta && meta.coalesceKey === 'task_detail' && task && task.id) {
+    const envMs = Number(process.env.DETAIL_DEBOUNCE_MS);
+    const debounceMs = Number.isFinite(envMs) && envMs >= 0
+      ? envMs
+      : Math.max(DEFAULT_DETAIL_DEBOUNCE_SEC, Number.isFinite(cfg.debounceSec) ? cfg.debounceSec : DEFAULT_TEAMS_DEBOUNCE_SEC) * 1000;
+    const key = `${tenantSlug}:${task.id}:${logEntry.by || ''}`;
+    const existing = teamsDetailTimers.get(key);
+    if (existing) clearTimeout(existing.timer);
+    const fields = existing ? existing.fields : new Set();
+    if (meta.detailField) fields.add(meta.detailField);
+    if (Array.isArray(logEntry.fields)) logEntry.fields.forEach((f) => fields.add(f));
+
+    const fire = () => {
+      teamsDetailTimers.delete(key);
+      const liveTenant = store.tenants[tenantSlug];
+      if (!liveTenant || !liveTenant.board) return;
+      const liveCfg = liveTenant.board.teamsWebhook;
+      if (!liveCfg || !liveCfg.enabled || !liveCfg.url) return;
+      const liveTask = (liveTenant.board.tasks || []).find((x) => x.id === task.id);
+      if (!liveTask) return;
+      const fieldList = Array.from(fields);
+      const finalParsed = {
+        ...parsed,
+        kind: 'task',
+        action: fieldList.length > 1 ? 'memperbarui detail' : parsed.action,
+        target: liveTask.title,
+        detail: fieldList.length > 1 ? `Diperbarui: ${fieldList.join(', ')}` : (parsed.detail || (fieldList[0] ? `Diperbarui: ${fieldList[0]}` : '')),
+      };
+      sendTeamsCardNow(tenantSlug, liveCfg, logEntry, finalParsed, liveTask);
+    };
+
+    if (debounceMs <= 0) {
+      setImmediate(fire);
+      return;
+    }
+    const timer = setTimeout(fire, debounceMs);
+    if (timer.unref) timer.unref();
+    teamsDetailTimers.set(key, { fields, timer });
+    return;
+  }
 
   if (parsed.kind === 'status' && task && task.id) {
     const debounceMs = Math.max(0, Math.min(60, Number.isFinite(cfg.debounceSec) ? cfg.debounceSec : DEFAULT_TEAMS_DEBOUNCE_SEC)) * 1000;
@@ -1162,6 +1277,39 @@ function addLog(text, user, taskId = null, meta = null) {
   const suffix = actor ? ` (oleh ${actor}${viaPart})` : (via ? ` (via MCP${agent ? ': ' + agent : ''})` : '');
   const task = taskId && board && Array.isArray(board.tasks) ? board.tasks.find((x) => x.id === taskId) : null;
   const assignees = task && Array.isArray(task.assignees) ? [...task.assignees] : [];
+  const coalesceKey = meta && meta.coalesceKey ? String(meta.coalesceKey) : '';
+  const detailField = meta && meta.detailField ? String(meta.detailField) : '';
+
+  // Gabungkan edit detail beruntun pada card yang sama (oleh user yang sama dalam 5 menit) menjadi 1 log saja
+  if (coalesceKey === 'task_detail' && taskId && Array.isArray(board.log)) {
+    const cutoff = Date.now() - DETAIL_LOG_COALESCE_MS;
+    const existIdx = board.log.findIndex((e) =>
+      e && e.coalesceKey === 'task_detail' &&
+      e.taskId === taskId &&
+      (e.by || '') === actor &&
+      (e.via || '') === via &&
+      Date.parse(e.ts || '') >= cutoff,
+    );
+    if (existIdx >= 0) {
+      const existing = board.log[existIdx];
+      const fields = Array.isArray(existing.fields) ? [...existing.fields] : [];
+      if (detailField && !fields.includes(detailField)) fields.push(detailField);
+      existing.fields = fields;
+      existing.ts = now();
+      existing.assignees = assignees;
+      const summaryText = fields.length > 1 && task
+        ? `Detail "${task.title}" diperbarui (${fields.join(', ')})`
+        : text;
+      existing.text = summaryText + suffix;
+      if (existIdx > 0) {
+        board.log.splice(existIdx, 1);
+        board.log.unshift(existing);
+      }
+      dispatchTeamsNotification(ctx.tenantSlug, existing, task, '', meta);
+      return;
+    }
+  }
+
   const entry = {
     ts: now(),
     text: text + suffix,
@@ -1170,10 +1318,12 @@ function addLog(text, user, taskId = null, meta = null) {
     agent,
     taskId: taskId || null,
     assignees,
+    ...(coalesceKey ? { coalesceKey } : {}),
+    ...(detailField ? { fields: [detailField] } : {}),
   };
   board.log.unshift(entry);
   if (board.log.length > LOG_LIMIT) board.log.length = LOG_LIMIT;
-  dispatchTeamsNotification(ctx.tenantSlug, entry, task, meta && meta.prevStatus ? meta.prevStatus : '');
+  dispatchTeamsNotification(ctx.tenantSlug, entry, task, meta && meta.prevStatus ? meta.prevStatus : '', meta);
 }
 
 /* ---------- auth, role & tenant access helper ---------- */
@@ -1668,6 +1818,16 @@ function parseLogEntry(l, task = null, board = null) {
     kind = 'task';
     action = 'memperbarui link doksli';
     target = m[1];
+  } else if ((m = clean.match(/^Detail "([^"]+)" diperbarui \(([^)]+)\)$/))) {
+    kind = 'task';
+    action = 'memperbarui detail';
+    target = m[1];
+    detail = m[2];
+  } else if ((m = clean.match(/^Prioritas "([^"]+)" diubah ke (.+)$/))) {
+    kind = 'task';
+    action = 'mengubah prioritas';
+    target = m[1];
+    detail = m[2];
   } else if ((m = clean.match(/^Deskripsi "([^"]+)" diperbarui$/))) {
     kind = 'task';
     action = 'memperbarui deskripsi';
@@ -2186,11 +2346,13 @@ route('POST', '/api/import', ({ body, user }) => {
   return saved(user);
 });
 
-route('POST', '/api/reset', ({ body, user }) => {
+route('POST', '/api/reset', async ({ body, user }) => {
   if (!isSuperAdmin(user)) throw forbidden('Hanya Super Admin yang memiliki izin untuk reset / clear database');
   backupNow();
   const slug = getTenantSlug();
-  const rev = getBoard().rev;
+  const oldBoard = getBoard();
+  const oldKeys = collectBoardMediaKeys(oldBoard, slug);
+  const rev = oldBoard.rev;
   let nextBoard;
   if (body && body.mode === 'seed') {
     nextBoard = seed();
@@ -2204,6 +2366,7 @@ route('POST', '/api/reset', ({ body, user }) => {
     getCtx().board = nextBoard;
     addLog('Database project dikosongkan (Clear DB)', user);
   }
+  await cleanupUnreferencedMedia(nextBoard, slug, oldKeys);
   return saved(user);
 });
 
@@ -2338,14 +2501,19 @@ route('POST', '/api/tasks', ({ body, user }) => {
   return saved(user);
 });
 
-route('PATCH', '/api/tasks/:id', ({ params, body, user }) => {
+route('PATCH', '/api/tasks/:id', async ({ params, body, user }) => {
   const board = getBoard();
+  const slug = getTenantSlug();
   const t = mustTask(params.id);
   if (typeof body.expectedUpdatedAt === 'string' && body.expectedUpdatedAt && t.updatedAt && body.expectedUpdatedAt !== t.updatedAt) {
     throw conflict('Task ini baru saja diubah oleh pengguna/agent lain. Muat ulang data terbaru sebelum menyimpan.');
   }
   const oldStatus = t.status;
   const oldTitle = t.title;
+  const oldDesc = t.desc || '';
+  const oldPriority = t.priority;
+  const oldMediaKeys = body.desc !== undefined ? extractTenantMediaKeys(oldDesc, null, slug) : new Set();
+
   Object.assign(t, taskFields(body, t));
   const want = isValidStatus(board, body.status) ? body.status : t.status;
   if (body.phaseId && body.phaseId !== t.phaseId) {
@@ -2359,16 +2527,28 @@ route('PATCH', '/api/tasks/:id', ({ params, body, user }) => {
     moveTask(t, want);
     addLog(`Status "${t.title}" diubah ke ${columnLabel(board, want)}`, user, t.id, { prevStatus: oldStatus });
   } else if (body.assignees !== undefined) {
-    addLog(`PIC "${t.title}" diperbarui: ${t.assignees.join(', ') || 'kosong'}`, user, t.id);
+    addLog(`PIC "${t.title}" diperbarui: ${t.assignees.join(', ') || 'kosong'}`, user, t.id, { coalesceKey: 'task_detail', detailField: 'PIC' });
   } else if (body.due !== undefined) {
-    addLog(`Deadline "${t.title}" diubah ke ${t.due || 'kosong'}`, user, t.id);
+    addLog(`Deadline "${t.title}" diubah ke ${t.due || 'kosong'}`, user, t.id, { coalesceKey: 'task_detail', detailField: 'Deadline' });
   } else if (body.links !== undefined) {
-    addLog(`Link Doksli pada "${t.title}" diperbarui`, user, t.id);
-  } else if (body.desc !== undefined) {
-    addLog(`Deskripsi "${t.title}" diperbarui`, user, t.id);
+    addLog(`Link Doksli pada "${t.title}" diperbarui`, user, t.id, { coalesceKey: 'task_detail', detailField: 'Link Doksli' });
+  } else if (body.priority !== undefined && t.priority !== oldPriority) {
+    addLog(`Prioritas "${t.title}" diubah ke ${t.priority}`, user, t.id, { coalesceKey: 'task_detail', detailField: 'Prioritas' });
+  } else if (body.desc !== undefined && t.desc !== oldDesc) {
+    addLog(`Deskripsi "${t.title}" diperbarui`, user, t.id, { coalesceKey: 'task_detail', detailField: 'Deskripsi' });
   } else if (body.title !== undefined && t.title !== oldTitle) {
-    addLog(`Judul card diubah menjadi "${t.title}"`, user, t.id);
+    addLog(`Judul card diubah menjadi "${t.title}"`, user, t.id, { coalesceKey: 'task_detail', detailField: 'Judul' });
   }
+
+  // Hapus file/gambar di S3/disk yang dibuang dari deskripsi tiket
+  if (oldMediaKeys.size > 0) {
+    const newMediaKeys = extractTenantMediaKeys(t.desc, null, slug);
+    const removedKeys = new Set([...oldMediaKeys].filter((k) => !newMediaKeys.has(k)));
+    if (removedKeys.size > 0) {
+      await cleanupUnreferencedMedia(board, slug, removedKeys);
+    }
+  }
+
   stampTaskTouch(t, false);
   return saved(user);
 });
@@ -2439,10 +2619,17 @@ route('POST', '/api/tasks/:id/comments', ({ params, body, user }) => {
   return saved(user);
 });
 
-route('DELETE', '/api/tasks/:id/comments/:cid', ({ params, user }) => {
+route('DELETE', '/api/tasks/:id/comments/:cid', async ({ params, user }) => {
+  const board = getBoard();
+  const slug = getTenantSlug();
   const t = mustTask(params.id);
+  const removed = (t.comments || []).find((c) => c.id === params.cid);
+  const removedKeys = removed ? extractTenantMediaKeys(removed.text, removed.attachments, slug) : new Set();
   t.comments = (t.comments || []).filter((c) => c.id !== params.cid);
   stampTaskTouch(t, false);
+  if (removedKeys.size > 0) {
+    await cleanupUnreferencedMedia(board, slug, removedKeys);
+  }
   return saved(user);
 });
 
@@ -2467,13 +2654,22 @@ route('POST', '/api/trash/:id/restore', ({ params, user }) => {
   return saved(user);
 });
 
-route('DELETE', '/api/trash/:id', ({ params, user }) => {
+route('DELETE', '/api/trash/:id', async ({ params, user }) => {
   if (!isSuperAdmin(user)) throw forbidden('Hanya Admin yang dapat menghapus permanen item di Sampah');
   const board = getBoard();
+  const slug = getTenantSlug();
   board.trash = Array.isArray(board.trash) ? board.trash : [];
-  const before = board.trash.length;
+  const target = board.trash.find((x) => x.id === params.id);
+  if (!target) throw notFound('Item di Sampah tidak ditemukan');
+  const candidateKeys = new Set();
+  if (target.type === 'task' && target.item) collectTaskMediaKeys(target.item, slug, candidateKeys);
+  if (target.type === 'phase' && Array.isArray(target.tasks)) {
+    for (const tk of target.tasks) collectTaskMediaKeys(tk, slug, candidateKeys);
+  }
   board.trash = board.trash.filter((x) => x.id !== params.id);
-  if (board.trash.length === before) throw notFound('Item di Sampah tidak ditemukan');
+  if (candidateKeys.size > 0) {
+    await cleanupUnreferencedMedia(board, slug, candidateKeys);
+  }
   return saved(user);
 });
 
@@ -2866,7 +3062,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    const fileMatch = req.method === 'GET' && pathname.match(/^\/api\/files\/([a-z0-9-]+)\/([a-zA-Z0-9._-]{4,120})$/);
+    const fileMatch = (req.method === 'GET' || req.method === 'DELETE') && pathname.match(/^\/api\/files\/([a-z0-9-]+)\/([a-zA-Z0-9._-]{4,120})$/);
     if (fileMatch) {
       if (pgConfigured && !pgReady) await initPostgres();
       const [, fTenant, fName] = fileMatch;
@@ -2874,7 +3070,18 @@ const server = http.createServer(async (req, res) => {
       if (!allowed.some((t) => t.slug === fTenant)) {
         throw forbidden('Anda tidak memiliki akses ke file project ini');
       }
-      const obj = await mediaStore.getObject(`boards/${fTenant}/${fName}`);
+      const objectKey = `boards/${fTenant}/${fName}`;
+      if (req.method === 'DELETE') {
+        const tenantObj = store.tenants[fTenant];
+        const stillUsed = tenantObj && tenantObj.board
+          ? collectBoardMediaKeys(tenantObj.board, fTenant).has(objectKey)
+          : false;
+        if (!stillUsed) {
+          await mediaStore.deleteObject(objectKey);
+        }
+        return sendJson(res, 200, { ok: true, deleted: !stillUsed });
+      }
+      const obj = await mediaStore.getObject(objectKey);
       if (!obj) throw notFound('File tidak ditemukan');
       const isInline = /^(image\/(webp|jpeg|png|gif)|application\/pdf)$/i.test(obj.contentType);
       const disp = isInline ? 'inline' : `attachment; filename="${fName.replace(/"/g, '')}"`;

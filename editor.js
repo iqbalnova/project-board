@@ -326,7 +326,9 @@
     let lastSavedHtml = cleanEditorHtml(editor);
     let saveTimer = null;
     let saving = false;
+    let pendingFlush = false;
     let dirty = false;
+    let justResizedUntil = 0;
 
     async function flushSave(force = false) {
       clearTimeout(saveTimer);
@@ -338,8 +340,12 @@
         statusPill.classList.remove('is-dirty');
         return;
       }
-      if (saving) return;
+      if (saving) {
+        pendingFlush = true;
+        return;
+      }
       saving = true;
+      pendingFlush = false;
       statusPill.textContent = 'Menyimpan…';
       try {
         if (onSave) await onSave(html);
@@ -353,6 +359,10 @@
         if (onToast) onToast(e.message || 'Gagal menyimpan deskripsi', true);
       } finally {
         saving = false;
+        if (pendingFlush) {
+          pendingFlush = false;
+          flushSave(false);
+        }
       }
     }
 
@@ -361,7 +371,7 @@
       statusPill.textContent = 'Mengetik…';
       statusPill.classList.add('is-dirty');
       clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => flushSave(false), 900);
+      saveTimer = setTimeout(() => flushSave(false), 2200);
     }
 
     /* --- Formatting & Block Insertion Helpers --- */
@@ -611,6 +621,8 @@
             const fig = document.createElement('figure');
             fig.className = 'ne-figure';
             fig.contentEditable = 'false';
+            fig.dataset.width = '55';
+            fig.style.width = '55%';
             const img = document.createElement('img');
             img.src = uploaded.url;
             img.alt = uploaded.name;
@@ -650,18 +662,144 @@
       }
     }
 
+    const IMG_PRESETS = [
+      ['S', 32, 'Kecil (32%)'],
+      ['M', 55, 'Sedang (55%)'],
+      ['L', 80, 'Besar (80%)'],
+      ['Full', 100, 'Lebar penuh (100%)'],
+    ];
+
+    function applyFigureWidth(fig, pct) {
+      const clamped = Math.max(20, Math.min(100, Math.round(pct)));
+      fig.dataset.width = String(clamped);
+      fig.style.width = `${clamped}%`;
+      fig.querySelectorAll('.ne-size-btn').forEach((b) => {
+        const target = Number(b.dataset.pct);
+        b.classList.toggle('is-active', Math.abs(target - clamped) <= 4);
+      });
+    }
+
     function decorateMediaNode(node) {
+      if (node.tagName === 'FIGURE') {
+        // Pulihkan ukuran tersimpan atau default rapi (55%) agar gambar tidak memenuhi layar
+        const savedPct = Number(node.dataset.width);
+        if (Number.isFinite(savedPct) && savedPct >= 20 && savedPct <= 100) {
+          node.style.width = `${Math.round(savedPct)}%`;
+        } else if (!node.style.width) {
+          node.dataset.width = '55';
+          node.style.width = '55%';
+        }
+        if (node.querySelector('.ne-media-bar')) return;
+
+        // Floating toolbar ala Notion (S / M / L / Full + Zoom + Hapus)
+        const bar = document.createElement('div');
+        bar.className = 'ne-media-bar ne-ui-only';
+        bar.contentEditable = 'false';
+
+        const curPct = Number(node.dataset.width) || 55;
+        IMG_PRESETS.forEach(([lbl, pct, ttl]) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'ne-size-btn' + (Math.abs(pct - curPct) <= 4 ? ' is-active' : '');
+          b.dataset.pct = String(pct);
+          b.title = ttl;
+          b.textContent = lbl;
+          b.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            applyFigureWidth(node, pct);
+            flushSave(true);
+          });
+          bar.appendChild(b);
+        });
+
+        const zoomBtn = document.createElement('button');
+        zoomBtn.type = 'button';
+        zoomBtn.className = 'ne-size-btn';
+        zoomBtn.title = 'Lihat gambar ukuran penuh';
+        zoomBtn.textContent = '🔍';
+        zoomBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const img = node.querySelector('img');
+          const cap = node.querySelector('figcaption');
+          if (img) openLightbox(img.src, cap ? cap.textContent : img.alt);
+        });
+        bar.appendChild(zoomBtn);
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'ne-size-btn is-del';
+        delBtn.title = 'Hapus gambar dari tiket & storage';
+        delBtn.textContent = '×';
+        delBtn.addEventListener('click', async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          node.remove();
+          await flushSave(true);
+          if (onToast) onToast('Gambar dihapus dari tiket & storage');
+        });
+        bar.appendChild(delBtn);
+
+        // Live width badge saat drag resize
+        const sizeBadge = document.createElement('span');
+        sizeBadge.className = 'ne-resize-badge ne-ui-only';
+        sizeBadge.hidden = true;
+
+        // Left & Right drag resize handles ala Notion
+        const makeHandle = (side) => {
+          const handle = document.createElement('div');
+          handle.className = `ne-resize-handle is-${side} ne-ui-only`;
+          handle.title = 'Tarik kiri/kanan untuk ubah ukuran gambar';
+          handle.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const editorW = Math.max(240, editor.clientWidth - 8);
+            const startX = e.clientX;
+            const startW = node.getBoundingClientRect().width;
+            node.classList.add('is-resizing');
+            sizeBadge.hidden = false;
+
+            const onMove = (ev) => {
+              const dx = ev.clientX - startX;
+              const delta = side === 'right' ? dx : -dx;
+              const nextW = Math.max(120, Math.min(editorW, startW + delta));
+              const pct = Math.max(20, Math.min(100, Math.round((nextW / editorW) * 100)));
+              applyFigureWidth(node, pct);
+              sizeBadge.textContent = `${pct}%`;
+            };
+            const onUp = () => {
+              window.removeEventListener('pointermove', onMove);
+              window.removeEventListener('pointerup', onUp);
+              window.removeEventListener('pointercancel', onUp);
+              node.classList.remove('is-resizing');
+              sizeBadge.hidden = true;
+              justResizedUntil = Date.now() + 260;
+              flushSave(true);
+            };
+            window.addEventListener('pointermove', onMove);
+            window.addEventListener('pointerup', onUp);
+            window.addEventListener('pointercancel', onUp);
+          });
+          return handle;
+        };
+
+        node.append(bar, sizeBadge, makeHandle('left'), makeHandle('right'));
+        return;
+      }
+
       if (node.querySelector('.ne-media-del')) return;
       const del = document.createElement('button');
       del.type = 'button';
       del.className = 'ne-media-del ne-ui-only';
-      del.title = 'Hapus dari deskripsi';
+      del.title = 'Hapus lampiran dari tiket & storage';
       del.textContent = '×';
-      del.addEventListener('click', (e) => {
+      del.addEventListener('click', async (e) => {
         e.preventDefault();
         e.stopPropagation();
         node.remove();
-        flushSave(true);
+        await flushSave(true);
+        if (onToast) onToast('Lampiran dihapus dari tiket & storage');
       });
       node.appendChild(del);
     }
@@ -915,6 +1053,7 @@
     });
 
     editor.addEventListener('click', (e) => {
+      if (Date.now() < justResizedUntil) return;
       const img = e.target.closest('figure.ne-figure img, img');
       if (img && editor.contains(img)) {
         const fig = img.closest('figure');

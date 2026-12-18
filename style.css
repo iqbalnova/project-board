@@ -827,21 +827,31 @@ select.phase-status-sel.st-done { color: var(--done); background-color: var(--do
 }
 .ne-table-bar[hidden] { display: none; }
 
-/* Embedded Figures & File Cards */
+/* Embedded Figures & File Cards (Notion-style Resizable Images) */
 .ne-figure {
   position: relative;
   margin: 12px 0;
-  padding: 6px;
+  padding: 5px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--panel-subtle);
-  width: fit-content;
+  width: 55%;
+  min-width: 140px;
   max-width: 100%;
+  transition: border-color .12s, box-shadow .12s;
+}
+.ne-figure:hover, .ne-figure.is-resizing {
+  border-color: var(--line-strong);
+}
+.ne-figure.is-resizing {
+  border-color: var(--active);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--active) 24%, transparent);
+  user-select: none;
 }
 .ne-figure img {
   display: block;
-  max-width: 100%;
-  max-height: 460px;
+  width: 100%;
+  height: auto;
   border-radius: 5px;
   cursor: zoom-in;
   object-fit: contain;
@@ -853,6 +863,97 @@ select.phase-status-sel.st-done { color: var(--done); background-color: var(--do
   padding: 0 4px;
   outline: none;
 }
+.ne-media-bar {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 4px;
+  border-radius: 7px;
+  background: rgba(24, 24, 27, 0.86);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .12s ease;
+  z-index: 4;
+}
+.ne-figure:hover .ne-media-bar,
+.ne-figure:focus-within .ne-media-bar,
+.ne-figure.is-resizing .ne-media-bar {
+  opacity: 1;
+  pointer-events: auto;
+}
+.ne-size-btn {
+  border: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 1.1;
+  transition: background .1s, color .1s;
+}
+.ne-size-btn:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+.ne-size-btn.is-active { background: #fff; color: #18181b; }
+.ne-size-btn.is-del { font-size: 14px; padding: 1px 6px; }
+.ne-size-btn.is-del:hover { background: var(--bad); color: #fff; }
+
+.ne-resize-handle {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 14px;
+  height: 44px;
+  max-height: 60%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ew-resize;
+  z-index: 5;
+  opacity: 0;
+  transition: opacity .12s ease;
+  touch-action: none;
+}
+.ne-resize-handle::after {
+  content: "";
+  width: 5px;
+  height: 36px;
+  max-height: 100%;
+  border-radius: 99px;
+  background: rgba(24, 24, 27, 0.72);
+  border: 1.5px solid rgba(255, 255, 255, 0.92);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+}
+.ne-resize-handle.is-left { left: 4px; }
+.ne-resize-handle.is-right { right: 4px; }
+.ne-figure:hover .ne-resize-handle,
+.ne-figure.is-resizing .ne-resize-handle {
+  opacity: 1;
+}
+.ne-figure.is-resizing .ne-resize-handle::after {
+  background: var(--active);
+}
+.ne-resize-badge {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: rgba(24, 24, 27, 0.86);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  pointer-events: none;
+  z-index: 6;
+}
+.ne-resize-badge[hidden] { display: none; }
+
 .ne-media-del {
   position: absolute;
   top: 10px;
@@ -870,7 +971,6 @@ select.phase-status-sel.st-done { color: var(--done); background-color: var(--do
   transition: opacity .12s, background .12s, color .12s;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
 }
-.ne-figure:hover .ne-media-del,
 .ne-file:hover .ne-media-del { opacity: 1; }
 .ne-media-del:hover { background: var(--bad); border-color: var(--bad); color: #fff; }
 .ne-file {
@@ -1748,7 +1848,12 @@ select.scope-status-sel.col-clr-rose { color: #be123c; background-color: #fff1f2
 }
 .mv button:hover { border-color: var(--ink); color: var(--text); }
 .drop-line { height: 2px; border-radius: 1px; background: var(--ink); }
-@media (hover: none) { .mv { display: flex; } .tcard { padding-right: 52px; } }
+@media (hover: none) {
+  .mv { display: flex; }
+  .tcard { padding-right: 52px; }
+  .ne-media-bar { opacity: 1; pointer-events: auto; }
+  .ne-file .ne-media-del { opacity: 1; }
+}
 
 /* ======================= TOAST & LIVE NOTIFICATIONS ======================= */
 #toast {
