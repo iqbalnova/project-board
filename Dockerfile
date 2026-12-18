@@ -8,7 +8,7 @@ ENV NODE_ENV=production \
 WORKDIR /app
 COPY package*.json ./
 RUN npm install --omit=dev --no-audit --no-fund
-COPY server.js mcp.js index.html app.js style.css ./
+COPY server.js mcp.js s3.js index.html app.js editor.js style.css ./
 
 RUN mkdir -p /data && chown -R node:node /data /app
 USER node

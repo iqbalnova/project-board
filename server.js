@@ -9,6 +9,7 @@ const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
 const { AsyncLocalStorage } = require('async_hooks');
+const createStorageClient = require('./s3');
 
 // Muat file .env lokal secara otomatis jika ada (tanpa dependency dotenv)
 const ENV_FILE = path.join(__dirname, '.env');
@@ -30,6 +31,9 @@ const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const MULTI_FILE = path.join(DATA_DIR, 'multi_db.json');
 const MAX_BODY = 5 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_IMAGE_UPLOAD_BYTES = 3.5 * 1024 * 1024;
+const MAX_DESC_LEN = 40000;
 const LOG_LIMIT = 2000;
 const TRASH_LIMIT = 100;
 const TRASH_TTL_MS = 30 * 86400000;
@@ -100,6 +104,69 @@ const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && 
 const addDays = (s, n) => new Date(Date.parse(s + 'T00:00:00Z') + n * DAY).toISOString().slice(0, 10);
 const diffDays = (a, b) => Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / DAY);
 const todayStr = () => new Date().toISOString().slice(0, 10);
+
+const mediaStore = createStorageClient({ dataDir: DATA_DIR });
+
+const ALLOWED_UPLOAD_MIMES = {
+  'image/webp': { ext: 'webp', isImage: true },
+  'image/jpeg': { ext: 'jpg', isImage: true },
+  'image/png': { ext: 'png', isImage: true },
+  'image/gif': { ext: 'gif', isImage: true },
+  'application/pdf': { ext: 'pdf', isImage: false },
+  'text/plain': { ext: 'txt', isImage: false },
+  'text/csv': { ext: 'csv', isImage: false },
+  'application/json': { ext: 'json', isImage: false },
+  'application/zip': { ext: 'zip', isImage: false },
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': { ext: 'docx', isImage: false },
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': { ext: 'xlsx', isImage: false },
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': { ext: 'pptx', isImage: false },
+  'application/msword': { ext: 'doc', isImage: false },
+  'application/vnd.ms-excel': { ext: 'xls', isImage: false },
+};
+
+function verifyImageMagicBytes(mime, buf) {
+  if (!buf || buf.length < 12) return false;
+  if (mime === 'image/webp') {
+    return buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP';
+  }
+  if (mime === 'image/jpeg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mime === 'image/png') {
+    return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  }
+  if (mime === 'image/gif') {
+    const hdr = buf.slice(0, 6).toString('ascii');
+    return hdr === 'GIF87a' || hdr === 'GIF89a';
+  }
+  return true;
+}
+
+function sanitizeRichDesc(v) {
+  if (typeof v !== 'string') return '';
+  let s = v.trim().slice(0, MAX_DESC_LEN);
+  // Buang tag berbahaya & event handler inline agar aman dari XSS sambil mempertahankan format Notion
+  s = s.replace(/<\s*(script|iframe|object|embed|style|svg|math|form|meta|link|base)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '');
+  s = s.replace(/<\s*(script|iframe|object|embed|style|svg|math|form|meta|link|base)\b[^>]*\/?>/gi, '');
+  s = s.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  s = s.replace(/(href|src)\s*=\s*(["'])\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"']*\2/gi, '$1=$2#$2');
+  return s;
+}
+
+function normalizeAttachments(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((a) => a && str(a.url, 1000))
+    .slice(0, 20)
+    .map((a) => ({
+      id: String(a.id || uid()),
+      name: str(a.name, 160) || 'file',
+      url: str(a.url, 1000),
+      mime: str(a.mime, 120) || 'application/octet-stream',
+      size: Number.isFinite(a.size) ? a.size : 0,
+      isImage: Boolean(a.isImage || /^image\//i.test(a.mime || '')),
+    }));
+}
 
 /* ---------- database ---------- */
 const TEAMS_EVENTS = ['blocker', 'comment', 'cr', 'status', 'task', 'phase'];
@@ -251,12 +318,13 @@ function normalize(d) {
       : [];
     const rawComments = Array.isArray(t.comments) ? t.comments : (Array.isArray(t.updates) ? t.updates : []);
     const comments = rawComments
-      .filter((c) => c && str(c.text, 1000))
+      .filter((c) => c && (str(c.text, 1000) || (Array.isArray(c.attachments) && c.attachments.length)))
       .slice(0, 100)
       .map((c) => ({
         id: String(c.id || uid()),
         user: str(c.user || c.role, 60) || 'user',
         text: str(c.text, 1000),
+        attachments: normalizeAttachments(c.attachments),
         ts: typeof c.ts === 'string' ? c.ts : now(),
         via: c.via === 'mcp' ? 'mcp' : '',
         agent: str(c.agent, 60),
@@ -282,9 +350,10 @@ function normalize(d) {
       assignees = t.assignee.split(/[,;]+/).map((x) => str(x.trim(), 60)).filter(Boolean);
     }
     return {
-      id: String(t.id), phaseId: t.phaseId, title: str(t.title, 200), desc: str(t.desc, 4000),
+      id: String(t.id), phaseId: t.phaseId, title: str(t.title, 200), desc: sanitizeRichDesc(t.desc),
       blockers,
       links, comments,
+      attachments: normalizeAttachments(t.attachments),
       status: validColIds.has(t.status) ? t.status : 'todo',
       priority: PRIORITY.includes(t.priority) ? t.priority : 'medium',
       assignees,
@@ -1353,11 +1422,14 @@ function taskFields(b, base = {}) {
       }))
     : (base.links || []);
   const comments = Array.isArray(m.comments)
-    ? m.comments.filter((c) => c && str(c.text, 1000)).slice(0, 100).map((c) => ({
+    ? m.comments.filter((c) => c && (str(c.text, 1000) || (Array.isArray(c.attachments) && c.attachments.length))).slice(0, 100).map((c) => ({
         id: String(c.id || uid()),
         user: str(c.user, 60) || 'user',
         text: str(c.text, 1000),
+        attachments: normalizeAttachments(c.attachments),
         ts: typeof c.ts === 'string' ? c.ts : now(),
+        via: c.via === 'mcp' ? 'mcp' : '',
+        agent: str(c.agent, 60),
       }))
     : (base.comments || []);
   let blockers = base.blockers || [];
@@ -1387,10 +1459,11 @@ function taskFields(b, base = {}) {
     assignees = [];
   }
   const assignee = assignees.join(', ');
+  const attachments = Array.isArray(m.attachments) ? normalizeAttachments(m.attachments) : (base.attachments || []);
   return {
-    title, desc: str(m.desc, 4000),
+    title, desc: sanitizeRichDesc(m.desc),
     blockers,
-    links, comments,
+    links, comments, attachments,
     priority: PRIORITY.includes(m.priority) ? m.priority : 'medium',
     assignees,
     assignee,
@@ -1487,6 +1560,8 @@ function buildAdminOverview() {
   const mem = process.memoryUsage();
   return {
     storage: pgReady ? 'postgresql' : 'local-file',
+    mediaStorage: mediaStore.s3Configured ? 's3' : 'local',
+    s3Bucket: mediaStore.s3Configured ? mediaStore.bucket : '',
     pgConfigured,
     pgError,
     memory: {
@@ -2343,19 +2418,24 @@ route('POST', '/api/tasks/:id/comments', ({ params, body, user }) => {
   const ctx = getCtx();
   const t = mustTask(params.id);
   const text = str(body.text, 1000);
-  if (!text) throw bad('Isi komentar tidak boleh kosong');
+  const attachments = normalizeAttachments(body.attachments);
+  if (!text && !attachments.length) throw bad('Isi komentar atau lampiran tidak boleh kosong');
   const sender = user || str(body.user, 60) || 'user';
   t.comments = t.comments || [];
   t.comments.push({
     id: uid(),
     user: sender,
     text,
+    attachments,
     ts: now(),
     via: ctx.via === 'mcp' ? 'mcp' : '',
     agent: ctx.via === 'mcp' ? str(ctx.agent, 60) : '',
   });
   stampTaskTouch(t, false);
-  addLog(`Komentar pada "${t.title}": "${str(text, 80)}"`, sender, t.id);
+  const logMsg = text
+    ? `Komentar pada "${t.title}": "${str(text, 80)}"`
+    : `Komentar pada "${t.title}": "Melampirkan ${attachments.length} file"`;
+  addLog(logMsg, sender, t.id);
   return saved(user);
 });
 
@@ -2483,6 +2563,7 @@ route('DELETE', '/api/changes/:id', ({ params, user }) => {
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/index.html': ['index.html', 'text/html; charset=utf-8'],
+  '/editor.js': ['editor.js', 'application/javascript; charset=utf-8'],
   '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
@@ -2500,7 +2581,7 @@ const SECURITY = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'same-origin',
-  'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
 };
 
 function send(res, status, body, headers = {}) {
@@ -2515,6 +2596,20 @@ function serveAsset(req, res, a) {
   if (req.headers['if-none-match'] === a.etag) return send(res, 304, null, headers);
   if (/\bgzip\b/.test(req.headers['accept-encoding'] || '')) return send(res, 200, a.gz, { ...headers, 'Content-Encoding': 'gzip' });
   return send(res, 200, a.raw, headers);
+}
+
+function readRawBody(req, maxBytes = MAX_UPLOAD_BYTES) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > maxBytes) { reject(new HttpError(413, `Ukuran file melebihi batas (${Math.round(maxBytes / 1048576)} MB)`)); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
 }
 
 function readBody(req) {
@@ -2735,6 +2830,62 @@ const server = http.createServer(async (req, res) => {
     const { user, authType, key: authKey } = auth;
     if (authType === 'mcp-key' && authKey) {
       touchMcpKeyUsage(authKey, authKey.label || 'API Key');
+    }
+
+    if (pathname === '/api/uploads' && req.method === 'POST') {
+      if (pgConfigured && !pgReady) await initPostgres();
+      const targetTenant = resolveRequestTenant(req, parsedUrl, user);
+      if (!targetTenant) throw forbidden('Project tidak ditemukan');
+      const mime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      const spec = ALLOWED_UPLOAD_MIMES[mime];
+      if (!spec) {
+        throw bad(`Tipe file tidak didukung (${mime || 'kosong'}). Gunakan gambar (WebP/JPG/PNG/GIF) atau dokumen (PDF/TXT/CSV/JSON/ZIP/Office).`);
+      }
+      const limitBytes = spec.isImage ? MAX_IMAGE_UPLOAD_BYTES : MAX_UPLOAD_BYTES;
+      const buf = await readRawBody(req, limitBytes);
+      if (!buf.length) throw bad('File kosong');
+      if (spec.isImage && !verifyImageMagicBytes(mime, buf)) {
+        throw bad('Isi file gambar tidak valid atau rusak');
+      }
+      let origName = '';
+      try { origName = decodeURIComponent(String(req.headers['x-filename'] || '')); } catch (_) { origName = String(req.headers['x-filename'] || ''); }
+      origName = str(origName.replace(/[\\/]/g, '_'), 160) || `file.${spec.ext}`;
+      const fileName = `${Date.now().toString(36)}-${crypto.randomBytes(5).toString('hex')}.${spec.ext}`;
+      const objectKey = `boards/${targetTenant.slug}/${fileName}`;
+      const putRes = await mediaStore.putObject(objectKey, buf, mime);
+      return sendJson(res, 200, {
+        ok: true,
+        id: fileName.replace(/\.[^.]+$/, ''),
+        key: objectKey,
+        url: `/api/files/${targetTenant.slug}/${fileName}`,
+        name: origName,
+        mime,
+        size: buf.length,
+        isImage: spec.isImage,
+        storage: putRes.backend,
+      });
+    }
+
+    const fileMatch = req.method === 'GET' && pathname.match(/^\/api\/files\/([a-z0-9-]+)\/([a-zA-Z0-9._-]{4,120})$/);
+    if (fileMatch) {
+      if (pgConfigured && !pgReady) await initPostgres();
+      const [, fTenant, fName] = fileMatch;
+      const allowed = allowedTenantsFor(user);
+      if (!allowed.some((t) => t.slug === fTenant)) {
+        throw forbidden('Anda tidak memiliki akses ke file project ini');
+      }
+      const obj = await mediaStore.getObject(`boards/${fTenant}/${fName}`);
+      if (!obj) throw notFound('File tidak ditemukan');
+      const isInline = /^(image\/(webp|jpeg|png|gif)|application\/pdf)$/i.test(obj.contentType);
+      const disp = isInline ? 'inline' : `attachment; filename="${fName.replace(/"/g, '')}"`;
+      const headers = {
+        'Content-Type': obj.contentType,
+        'Content-Disposition': disp,
+        'Cache-Control': 'private, max-age=31536000, immutable',
+        ...(obj.etag ? { ETag: obj.etag } : {}),
+      };
+      if (obj.etag && req.headers['if-none-match'] === obj.etag) return send(res, 304, null, headers);
+      return send(res, 200, obj.buffer, headers);
     }
 
     if (pathname.startsWith('/api/')) {

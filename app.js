@@ -87,9 +87,11 @@
     q: '',
     refocus: null,
     drawerTaskId: null,
+    drawerWide: store.get('drawerWide') === '1',
     pendingRouteTaskId: initRoute.cardId,
     drawerRefocusComment: false,
     addingBlocker: false,
+    addingLink: false,
     needLogin: false,
     cascade: store.get('cascade') !== '0',
     theme: store.get('theme') === 'dark' ? 'dark' : 'light',
@@ -109,6 +111,7 @@
   };
   let dragging = false;
   let dragId = null;
+  let activeDrawerEditor = null;
 
   /* ======================= TEMA & NOTIFIKASI ICON ======================= */
   const SUN_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>';
@@ -1125,7 +1128,14 @@
   }
 
   function openTaskDrawer(t, pushUrl = true) {
-    if (ui.drawerTaskId !== t.id) ui.addingBlocker = false;
+    if (activeDrawerEditor && ui.drawerTaskId !== t.id) {
+      activeDrawerEditor.flushSave(false).catch(() => {});
+      activeDrawerEditor = null;
+    }
+    if (ui.drawerTaskId !== t.id) {
+      ui.addingBlocker = false;
+      ui.addingLink = false;
+    }
     const needSwitchToKanban = ui.view !== 'kanban' || ui.phaseId !== t.phaseId;
     ui.view = 'kanban';
     ui.phaseId = t.phaseId;
@@ -1154,8 +1164,13 @@
   }
 
   function closeTaskDrawer(pushUrl = true) {
+    if (activeDrawerEditor) {
+      activeDrawerEditor.flushSave(false).catch(() => {});
+      activeDrawerEditor = null;
+    }
     ui.drawerTaskId = null;
     ui.addingBlocker = false;
+    ui.addingLink = false;
     ui.returnToInbox = false;
     document.querySelectorAll('.tcard.is-selected').forEach((el) => {
       el.classList.remove('is-selected');
@@ -1172,6 +1187,8 @@
     if (!drawer || !backdrop) return;
 
     if (!ui.drawerTaskId || ui.needLogin) {
+      activeDrawerEditor = null;
+      drawer.classList.remove('is-wide');
       drawer.hidden = true;
       backdrop.hidden = true;
       drawer.replaceChildren();
@@ -1180,12 +1197,16 @@
 
     const t = S.tasks.find((x) => x.id === ui.drawerTaskId);
     if (!t) {
+      activeDrawerEditor = null;
       ui.drawerTaskId = null;
       syncUrlWithDrawer(null, true);
+      drawer.classList.remove('is-wide');
       drawer.hidden = true;
       backdrop.hidden = true;
       return;
     }
+
+    drawer.classList.toggle('is-wide', !!ui.drawerWide);
 
     const ph = phaseById(t.phaseId);
     const cr = t.crId ? S.changes.find((c) => c.id === t.crId) : null;
@@ -1193,12 +1214,13 @@
     const blockers = blockersOf(t);
     const comments = t.comments || [];
     const me = (S.me && S.me.user) || 'admin';
+    let liveUpdatedAt = t.updatedAt;
 
     const patchField = safe(async (patch) => {
       await mutate('PATCH', `/api/tasks/${t.id}`, patch);
     });
 
-    // Top bar dengan tombol Kembali ke Inbox, Copy Link & Refresh
+    // Top bar ala Notion (Breadcrumb + Expand/Collapse Side Peek + Copy Link + Actions)
     const topBar = h('div', { class: 'drawer-top' },
       h('div', { class: 'drawer-top-left' },
         ui.returnToInbox && h('button', {
@@ -1210,6 +1232,18 @@
             openInbox(ui.inboxScope || 'project');
           },
         }, '← Inbox'),
+        h('button', {
+          type: 'button',
+          class: 'btn xs ghost',
+          title: ui.drawerWide ? 'Kembali ke tampilan Side Peek' : 'Perluas halaman detail ala Notion',
+          onclick: () => {
+            ui.drawerWide = !ui.drawerWide;
+            store.set('drawerWide', ui.drawerWide ? '1' : '0');
+            drawer.classList.toggle('is-wide', ui.drawerWide);
+            renderDrawer();
+          },
+        }, ui.drawerWide ? '⤡ Ringkas' : '⤢ Perluas'),
+        h('span', { class: 'nt-crumb-sep' }, '|'),
         h('span', { style: { fontWeight: '600', color: 'var(--text-sec)' } }, ph ? ph.name : 'Phase'),
         h('span', {}, '/'),
         h('button', {
@@ -1221,12 +1255,12 @@
         t.origin === 'change' && badge('CR', 'cr')),
       h('div', { class: 'drawer-top-actions' },
         h('button', {
-          type: 'button', class: 'btn xs',
-          title: `Salin link card`,
+          type: 'button', class: 'btn xs ghost',
+          title: 'Salin link card',
           onclick: () => copyCardLink(t),
         }, 'Copy Link'),
         h('button', {
-          type: 'button', class: 'btn xs',
+          type: 'button', class: 'btn xs ghost',
           title: 'Refresh data',
           onclick: () => refreshState(true),
         }, 'Refresh'),
@@ -1234,31 +1268,42 @@
           type: 'button', class: 'btn xs danger',
           onclick: safe(async () => {
             if (!confirm(`Hapus "${t.title}"?`)) return;
+            activeDrawerEditor = null;
             await mutate('DELETE', `/api/tasks/${t.id}`);
             closeTaskDrawer();
           }),
         }, 'Hapus'),
         h('button', { type: 'button', class: 'btn xs', onclick: () => closeTaskDrawer() }, 'Tutup')));
 
-    // Title input (auto-save)
-    const titleIn = h('input', {
-      class: 'drawer-title-input',
-      value: t.title,
+    // Notion Page Title (auto-grow textarea)
+    const titleIn = h('textarea', {
+      class: 'nt-title',
+      rows: 1,
       maxlength: 200,
-      placeholder: 'Judul Scope / Ticket...',
+      placeholder: 'Judul Ticket tanpa nama…',
+      oninput: () => {
+        titleIn.style.height = 'auto';
+        titleIn.style.height = titleIn.scrollHeight + 'px';
+      },
       onblur: () => {
-        const val = titleIn.value.trim();
-        if (val && val !== t.title) patchField({ title: val, expectedUpdatedAt: t.updatedAt });
+        const val = titleIn.value.replace(/\s+/g, ' ').trim();
+        if (val && val !== t.title) patchField({ title: val, expectedUpdatedAt: liveUpdatedAt });
+        else if (!val) titleIn.value = t.title;
       },
       onkeydown: (e) => {
         if (e.key === 'Enter') { e.preventDefault(); titleIn.blur(); }
       },
+    }, t.title);
+    requestAnimationFrame(() => {
+      titleIn.style.height = 'auto';
+      titleIn.style.height = titleIn.scrollHeight + 'px';
     });
 
-    // Properties Grid (PIC dropdown dari env users)
+    // Notion Properties Table (clean 2-column metadata)
     const curAssignees = assigneesOf(t);
     const allUsers = Array.from(new Set([...envUsers(), ...curAssignees]));
     const isDueOrOver = t.due && t.status !== 'done' && t.due <= todayStr();
+    const curCol = colById(t.status);
 
     const picPills = h('div', { class: 'pic-pills-wrap' },
       allUsers.map((u) => {
@@ -1279,92 +1324,87 @@
         isSelected && h('span', { class: 'pic-chk' }, '✓'));
       }));
 
-    const propGrid = h('div', { class: 'prop-grid' },
-      h('label', { class: 'prop-item' },
-        h('span', {}, 'Status'),
-        h('select', { onchange: (e) => patchField({ status: e.target.value }) },
-          boardCols().map((c) => h('option', { value: c.id, selected: c.id === t.status }, c.label)))),
-      h('label', { class: 'prop-item' },
-        h('span', {}, 'Prioritas'),
-        h('select', { onchange: (e) => patchField({ priority: e.target.value }) },
-          PRIO_OPTIONS.map(([v, l]) => h('option', { value: v, selected: v === t.priority }, l)))),
-      h('label', { class: 'prop-item' },
-        h('span', {}, 'Phase'),
-        h('select', { onchange: (e) => patchField({ phaseId: e.target.value }) },
-          phases().map((p) => h('option', { value: p.id, selected: p.id === t.phaseId }, p.name + (p.locked ? ' (Locked)' : ''))))),
-      h('label', { class: 'prop-item' },
-        h('span', {}, 'Deadline' + (isDueOrOver ? ' (Lewat / Hari H)' : '')),
-        h('input', {
-          type: 'date', value: t.due || '',
-          class: isDueOrOver ? 'due-over-input' : '',
-          onchange: (e) => patchField({ due: e.target.value }),
-        })),
-      h('div', { class: 'prop-pics-full' },
-        h('span', { class: 'prop-hdr' }, `PIC / Assignee (${curAssignees.length ? curAssignees.join(', ') : 'Belum dipilih - klik untuk assign'})`),
-        picPills));
-
-    // 1. DESKRIPSI (Di paling atas setelah properti)
-    const descIn = h('textarea', {
-      rows: 4,
-      maxlength: 4000,
-      placeholder: 'Tulis deskripsi, spesifikasi, atau catatan context (otomatis disimpan saat selesai ketik)...',
-      onblur: () => {
-        if (descIn.value !== (t.desc || '')) patchField({ desc: descIn.value, expectedUpdatedAt: t.updatedAt });
-      },
-    }, t.desc || '');
-
-    const descSec = h('div', { class: 'ws-section' },
-      h('div', { class: 'ws-head' },
-        h('span', {}, 'DESKRIPSI')),
-      descIn,
-      t.desc && /https?:\/\//.test(t.desc) && h('div', { class: 'notion-preview' },
-        h('div', { class: 'small muted', style: { marginBottom: '4px', fontWeight: '600' } }, 'Link Aktif di Deskripsi:'),
-        renderLinkedText(t.desc)));
-
-    // 2. LINK DOKSLI (Section tersendiri)
-    const lTitleIn = h('input', { name: 'ltitle', placeholder: 'Label (mis: Figma / API Spec / PRD)', maxlength: 120 });
+    // Link Doksli inline di properties
+    const lTitleIn = h('input', { name: 'ltitle', placeholder: 'Label (Figma / API Spec / PRD)', maxlength: 120 });
     const lUrlIn = h('input', { name: 'lurl', placeholder: 'https://...', maxlength: 1000 });
     const addLinkForm = h('form', {
-      class: 'link-add-row',
+      class: 'link-add-row nt-link-form',
       onsubmit: safe(async (e) => {
         e.preventDefault();
         let url = lUrlIn.value.trim();
         if (!url) return;
         if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
         links.push({ id: String(Date.now()), title: lTitleIn.value.trim() || url, url });
+        ui.addingLink = false;
         await patchField({ links });
       }),
-    }, lTitleIn, lUrlIn, h('button', { type: 'submit', class: 'btn xs' }, '+ Link'));
+    }, lTitleIn, lUrlIn,
+    h('button', { type: 'submit', class: 'btn xs primary' }, 'Simpan'),
+    h('button', { type: 'button', class: 'btn xs ghost', onclick: () => { ui.addingLink = false; renderDrawer(); } }, 'Batal'));
+    if (ui.addingLink) requestAnimationFrame(() => lTitleIn.focus());
 
-    const linksSec = h('div', { class: 'ws-section' },
-      h('div', { class: 'ws-head' },
-        h('span', {}, `LINK DOKSLI (${links.length})`)),
-      links.length > 0 && h('div', { class: 'links-list' },
-        links.map((l, idx) => h('div', { class: 'link-card' },
-          h('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer' }, `${l.title} ↗`),
-          h('button', {
-            type: 'button', title: 'Hapus link',
-            onclick: () => { links.splice(idx, 1); patchField({ links }); },
-          }, '×')))),
-      addLinkForm);
+    const propRow = (icon, key, valEl) => h('div', { class: 'nt-prop-row' },
+      h('div', { class: 'nt-prop-key' },
+        h('span', { class: 'nt-prop-ic', 'aria-hidden': 'true' }, icon),
+        h('span', {}, key)),
+      h('div', { class: 'nt-prop-val' }, valEl));
 
-    // 3. MULTI-BLOCKER (Jika kosong dan belum klik tambah -> sisa tombol '+ Tambah Blocker' saja)
-    let blockerSec;
-    if (!blockers.length && !ui.addingBlocker) {
-      blockerSec = h('div', { class: 'blocker-add-trigger' },
+    const propsTable = h('div', { class: 'nt-props' },
+      propRow('◉', 'Status',
+        h('select', {
+          class: 'nt-select scope-status-sel' + (curCol && curCol.color ? ' col-clr-' + curCol.color : ''),
+          onchange: (e) => patchField({ status: e.target.value }),
+        }, boardCols().map((c) => h('option', { value: c.id, selected: c.id === t.status }, c.label)))),
+      propRow('⚑', 'Prioritas',
+        h('select', {
+          class: 'nt-select nt-prio-' + t.priority,
+          onchange: (e) => patchField({ priority: e.target.value }),
+        }, PRIO_OPTIONS.map(([v, l]) => h('option', { value: v, selected: v === t.priority }, l)))),
+      propRow('◫', 'Phase',
+        h('select', {
+          class: 'nt-select',
+          onchange: (e) => patchField({ phaseId: e.target.value }),
+        }, phases().map((p) => h('option', { value: p.id, selected: p.id === t.phaseId }, p.name + (p.locked ? ' (Locked)' : ''))))),
+      propRow('◷', 'Deadline',
+        h('div', { class: 'nt-date-wrap' },
+          h('input', {
+            type: 'date',
+            value: t.due || '',
+            class: 'nt-date' + (isDueOrOver ? ' due-over-input' : ''),
+            onchange: (e) => patchField({ due: e.target.value }),
+          }),
+          isDueOrOver && badge('Lewat / Hari H', 'over'))),
+      propRow('◎', 'PIC', picPills),
+      propRow('↗', 'Link Doksli',
+        h('div', { class: 'nt-links-val' },
+          h('div', { class: 'links-list' },
+            links.map((l, idx) => h('div', { class: 'link-card' },
+              h('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer' }, `${l.title} ↗`),
+              h('button', {
+                type: 'button', title: 'Hapus link',
+                onclick: () => { links.splice(idx, 1); patchField({ links }); },
+              }, '×'))),
+            !ui.addingLink && h('button', {
+              type: 'button',
+              class: 'nt-inline-add',
+              onclick: () => { ui.addingLink = true; renderDrawer(); },
+            }, '+ Tambah link')),
+          ui.addingLink && addLinkForm)),
+      !blockers.length && !ui.addingBlocker && propRow('⚠', 'Blocker',
         h('button', {
           type: 'button',
-          class: 'btn small danger',
+          class: 'nt-inline-add is-danger',
           onclick: () => { ui.addingBlocker = true; renderDrawer(); },
-        }, '+ Tambah Blocker'));
-    } else {
+        }, '+ Laporkan blocker')));
+
+    // Blocker Callout (hanya muncul jika ada blocker aktif atau sedang menambah)
+    let blockerSec = null;
+    if (blockers.length || ui.addingBlocker) {
       const bIn = h('input', {
-        placeholder: 'Tulis kendala / blocker baru... (tekan Enter)',
+        placeholder: 'Tulis kendala / blocker baru… (tekan Enter)',
         maxlength: 500,
       });
-      if (ui.addingBlocker) {
-        requestAnimationFrame(() => bIn.focus());
-      }
+      if (ui.addingBlocker) requestAnimationFrame(() => bIn.focus());
       const addBlockerForm = h('form', {
         class: 'comment-form',
         onsubmit: safe(async (e) => {
@@ -1384,7 +1424,7 @@
 
       blockerSec = h('div', { class: 'ws-section blocker-sec' },
         h('div', { class: 'ws-head' },
-          h('span', { style: { color: 'var(--bad)' } }, `BLOCKER / KENDALA (${blockers.length})`),
+          h('span', { style: { color: 'var(--bad)' } }, `⚠ BLOCKER / KENDALA (${blockers.length})`),
           !ui.addingBlocker && h('button', {
             type: 'button', class: 'btn xs danger',
             onclick: () => { ui.addingBlocker = true; renderDrawer(); },
@@ -1406,10 +1446,126 @@
         ui.addingBlocker && addBlockerForm);
     }
 
-    // 4. KOMENTAR TIM
+    // Notion Rich Document Editor (silent auto-save tanpa merusak posisi kursor)
+    const NE = window.NotionEditor;
+    let docSection;
+    if (NE && typeof NE.createNotionEditor === 'function') {
+      activeDrawerEditor = NE.createNotionEditor({
+        value: t.desc || '',
+        tenantSlug: currentTenantSlug(),
+        onToast: (msg, isErr) => toast(msg, isErr),
+        onSave: async (html) => {
+          const nextState = await api('PATCH', `/api/tasks/${t.id}`, {
+            desc: html,
+            expectedUpdatedAt: liveUpdatedAt,
+          });
+          S = nextState;
+          syncTenantFromState(S);
+          if (S.log && S.log[0]) ui.lastSeenLogTs = S.log[0].ts;
+          const fresh = S.tasks.find((x) => x.id === t.id);
+          if (fresh) {
+            liveUpdatedAt = fresh.updatedAt;
+            const cardEl = document.getElementById('card-' + t.id);
+            if (cardEl) cardEl.dataset.q = taskText(fresh);
+          }
+        },
+      });
+      docSection = h('div', { class: 'nt-doc-sec' }, activeDrawerEditor.el);
+    } else {
+      activeDrawerEditor = null;
+      const descIn = h('textarea', {
+        rows: 5,
+        maxlength: 40000,
+        placeholder: 'Tulis deskripsi atau spesifikasi…',
+        onblur: () => {
+          if (descIn.value !== (t.desc || '')) patchField({ desc: descIn.value, expectedUpdatedAt: liveUpdatedAt });
+        },
+      }, t.desc || '');
+      docSection = h('div', { class: 'nt-doc-sec' }, descIn);
+    }
+
+    // Komentar Tim (mendukung paste / upload gambar & lampiran)
+    const pendingAtts = [];
+    const pendingBar = h('div', { class: 'cmt-pending-bar', hidden: true });
+    function renderPendingAtts() {
+      if (!pendingAtts.length) {
+        pendingBar.hidden = true;
+        pendingBar.replaceChildren();
+        return;
+      }
+      pendingBar.hidden = false;
+      pendingBar.replaceChildren(
+        ...pendingAtts.map((att, idx) => h('div', { class: 'cmt-pending-chip' },
+          att.isImage
+            ? h('img', { src: att.url, alt: att.name, class: 'cmt-pending-thumb' })
+            : h('span', { class: 'cmt-pending-ic' }, '📎'),
+          h('span', { class: 'cmt-pending-name' }, att.name),
+          h('button', {
+            type: 'button',
+            title: 'Hapus lampiran',
+            onclick: () => { pendingAtts.splice(idx, 1); renderPendingAtts(); },
+          }, '×'))),
+      );
+    }
+
+    async function handleCommentFiles(fileList) {
+      if (!NE || !fileList || !fileList.length) return;
+      for (const f of Array.from(fileList)) {
+        if (pendingAtts.length >= 6) {
+          toast('Maksimal 6 lampiran per komentar', true);
+          break;
+        }
+        try {
+          const uploaded = await NE.uploadFileToBoard(f, {
+            tenantSlug: currentTenantSlug(),
+            onToast: (msg, isErr) => toast(msg, isErr),
+          });
+          pendingAtts.push({
+            id: uploaded.id,
+            url: uploaded.url,
+            name: uploaded.name,
+            mime: uploaded.mime,
+            size: uploaded.size,
+            isImage: !!uploaded.isImage,
+          });
+          renderPendingAtts();
+        } catch (ex) {
+          toast(ex.message, true);
+        }
+      }
+    }
+
+    const cmtFileIn = h('input', {
+      type: 'file',
+      multiple: true,
+      accept: 'image/png,image/jpeg,image/webp,image/gif,.pdf,.txt,.csv,.json,.zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx',
+      hidden: true,
+      onchange: () => {
+        if (cmtFileIn.files && cmtFileIn.files.length) handleCommentFiles(cmtFileIn.files);
+        cmtFileIn.value = '';
+      },
+    });
+
     const commentIn = h('input', {
-      placeholder: `Tulis komentar sebagai ${me}… (tekan Enter)`,
+      placeholder: `Tulis komentar sebagai ${me}… (Enter kirim · Ctrl+V tempel screenshot)`,
       maxlength: 1000,
+      onpaste: (e) => {
+        const dt = e.clipboardData;
+        if (!dt) return;
+        const files = [];
+        if (dt.items) {
+          for (const it of dt.items) {
+            if (it.kind === 'file') {
+              const f = it.getAsFile();
+              if (f) files.push(f);
+            }
+          }
+        }
+        if (files.length) {
+          e.preventDefault();
+          handleCommentFiles(files);
+        }
+      },
     });
     if (ui.drawerRefocusComment) {
       ui.drawerRefocusComment = false;
@@ -1417,24 +1573,59 @@
     }
 
     const commentForm = h('form', {
-      class: 'comment-form',
+      class: 'cmt-composer',
       onsubmit: safe(async (e) => {
         e.preventDefault();
         const text = commentIn.value.trim();
-        if (!text) return;
+        if (!text && !pendingAtts.length) return;
         ui.drawerRefocusComment = true;
-        await mutate('POST', `/api/tasks/${t.id}/comments`, { text });
+        await mutate('POST', `/api/tasks/${t.id}/comments`, {
+          text,
+          attachments: pendingAtts.slice(),
+        });
       }),
-    }, commentIn, h('button', { type: 'submit', class: 'btn xs primary' }, 'Kirim'));
+    },
+    pendingBar,
+    h('div', { class: 'comment-form' },
+      h('button', {
+        type: 'button',
+        class: 'btn xs ghost cmt-att-btn',
+        title: 'Lampirkan gambar (otomatis kompres) atau file',
+        onclick: () => cmtFileIn.click(),
+      }, '📎'),
+      commentIn,
+      h('button', { type: 'submit', class: 'btn xs primary' }, 'Kirim')),
+    cmtFileIn);
 
-    const commentSec = h('div', { class: 'ws-section' },
-      h('div', { class: 'ws-head' },
-        h('span', {}, `KOMENTAR (${comments.length})`),
-        h('span', { class: 'muted small' }, `Aktif sebagai: ${me}`)),
+    const renderCommentAtts = (atts) => {
+      if (!Array.isArray(atts) || !atts.length) return null;
+      return h('div', { class: 'cmt-att-list' },
+        atts.map((att) => att.isImage
+          ? h('button', {
+              type: 'button',
+              class: 'cmt-att-img-btn',
+              title: `${att.name} — klik untuk perbesar`,
+              onclick: () => NE && NE.openLightbox(att.url, att.name),
+            }, h('img', { src: att.url, alt: att.name, class: 'cmt-att-img', loading: 'lazy' }))
+          : h('a', {
+              href: att.url,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              class: 'cmt-att-file',
+            },
+            h('span', {}, '📎'),
+            h('span', { class: 'cmt-att-fname' }, att.name),
+            att.size && NE && h('span', { class: 'muted' }, NE.formatBytes(att.size)))));
+    };
+
+    const commentSec = h('div', { class: 'nt-comments' },
+      h('div', { class: 'nt-sec-head' },
+        h('span', {}, `Komentar (${comments.length})`),
+        h('span', { class: 'muted small' }, `Aktif sebagai ${me}`)),
       comments.length > 0
         ? h('ul', { class: 'comment-list' },
             comments.map((c) => h('li', { class: 'comment-item' },
-              h('span', { class: 'comment-avatar', title: c.user }, initials(c.user)),
+              h('span', { class: 'comment-avatar ' + avatarTone(c.user), title: c.user }, initials(c.user)),
               h('div', { class: 'comment-main' },
                 h('div', { class: 'comment-head' },
                   h('span', { class: 'comment-user' }, c.user),
@@ -1446,12 +1637,13 @@
                       await mutate('DELETE', `/api/tasks/${t.id}/comments/${c.id}`);
                     }),
                   }, '×')),
-                h('div', { class: 'comment-text' }, renderLinkedText(c.text))))))
-        : h('div', { class: 'muted small' }, 'Belum ada komentar di ticket ini.'),
+                c.text && h('div', { class: 'comment-text' }, renderLinkedText(c.text)),
+                renderCommentAtts(c.attachments)))))
+        : h('div', { class: 'muted small' }, 'Belum ada komentar. Bisa ketik atau langsung Ctrl+V screenshot.'),
       commentForm);
 
-    const body = h('div', { class: 'drawer-body' },
-      h('div', {},
+    const page = h('div', { class: 'nt-page' },
+      h('div', { class: 'nt-head' },
         titleIn,
         (t.updatedVia === 'mcp' || t.createdVia === 'mcp') && h('div', { class: 'drawer-mcp-note' },
           mcpBadge('mcp', t.updatedVia === 'mcp' ? t.updatedAgent : t.createdAgent),
@@ -1460,12 +1652,14 @@
             : `Dibuat oleh ${t.createdBy || 'user'} (${fmtTime(t.createdAt)})`)),
         t.origin === 'change' && cr && h('p', { class: 'muted small', style: { marginTop: '6px' } },
           `Masuk lewat Change Request${cr.requestedBy ? ' dari ' + cr.requestedBy : ''}${cr.decisionNote ? ' — ' + cr.decisionNote : ''}.`)),
-      propGrid,
-      descSec,
-      linksSec,
+      propsTable,
       blockerSec,
+      h('hr', { class: 'nt-divider' }),
+      docSection,
+      h('hr', { class: 'nt-divider' }),
       commentSec);
 
+    const body = h('div', { class: 'drawer-body' }, page);
     drawer.replaceChildren(topBar, body);
     drawer.hidden = false;
     backdrop.hidden = false;
@@ -2203,6 +2397,9 @@
 
     const mem = overview.memory;
     const storageLabel = overview.storage === 'postgresql' ? 'PostgreSQL' : 'Local File';
+    const mediaLabel = overview.mediaStorage === 's3'
+      ? `S3 (${overview.s3Bucket || 'bucket'})`
+      : 'Local Disk';
     return h('div', { class: 'wrap' },
       overview.storage !== 'postgresql' && h('div', { class: 'form-err' },
         overview.pgConfigured
@@ -2210,6 +2407,7 @@
           : 'Database PostgreSQL belum terdeteksi di environment. Saat ini berjalan di Local File sementara (data akan hilang saat container di-redeploy).'),
       mem && h('div', { class: 'admin-sys-bar' },
         h('span', {}, `Storage: ${storageLabel}`),
+        h('span', {}, `Media: ${mediaLabel}`),
         h('span', {}, `RAM: ${mem.rssMb} MB (Heap ${mem.heapUsedMb} MB)`),
         h('span', {}, `Endpoint MCP: ${window.location.origin}/mcp`)),
       h('div', { class: 'admin-grid' },
@@ -3141,6 +3339,7 @@
     const over = t.due && t.status !== 'done' && t.due <= todayStr();
     const linksCount = (t.links || []).length;
     const commentsCount = (t.comments || []).length;
+    const hasMedia = /<(img|table)\b|ne-file/i.test(t.desc || '') || (t.comments || []).some((c) => Array.isArray(c.attachments) && c.attachments.length > 0);
     const bCount = blockersOf(t).length;
     const pics = assigneesOf(t);
     const cols = activeCols();
@@ -3446,7 +3645,7 @@
   }
 
   /* ======================= KANBAN ======================= */
-  const taskText = (t) => `${t.title} ${assigneesOf(t).join(' ')} ${t.desc} ${blockersOf(t).map((b) => b.text).join(' ')}`.toLowerCase();
+  const taskText = (t) => `${t.title} ${assigneesOf(t).join(' ')} ${String(t.desc || '').replace(/<[^>]+>/g, ' ')} ${blockersOf(t).map((b) => b.text).join(' ')}`.toLowerCase();
   const moveTask = safe((id, status, index) => mutate('POST', `/api/tasks/${id}/move`, { status, index }));
 
   function clearDrop() { document.querySelectorAll('.drop-line').forEach((e) => e.remove()); }
@@ -3642,6 +3841,7 @@
     const idx = cols.findIndex((c) => c.id === t.status);
     const linksCount = (t.links || []).length;
     const commentsCount = (t.comments || []).length;
+    const hasMedia = /<(img|table)\b|ne-file/i.test(t.desc || '') || (t.comments || []).some((c) => Array.isArray(c.attachments) && c.attachments.length > 0);
     const bCount = blockersOf(t).length;
     const pics = assigneesOf(t);
     const isSelected = ui.drawerTaskId === t.id;
@@ -3668,6 +3868,7 @@
     h('div', { class: 'tt' }, t.title),
     h('div', { class: 'tmeta' },
       bCount > 0 && badge(bCount > 1 ? `${bCount} Blocker` : 'Blocker', 'over'),
+      hasMedia && badge('📎 Media', ''),
       commentsCount > 0 && badge(`${commentsCount} Komentar`, ''),
       linksCount > 0 && badge(`${linksCount} Link`, ''),
       t.origin === 'change' && badge('CR', 'cr'),
@@ -3913,6 +4114,7 @@
     if (acctBackdrop) acctBackdrop.addEventListener('click', () => closeAccountSheet());
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !dlg.open) {
+        if (document.getElementById('ne-lightbox')) return;
         if (ui.accountOpen) closeAccountSheet();
         else if (ui.inboxOpen) closeInbox();
         else if (ui.drawerTaskId) { ui.returnToInbox = false; closeTaskDrawer(); }
@@ -3969,8 +4171,9 @@
           }
 
           const a = document.activeElement;
-          const isTyping = a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName);
-          if (!dlg.open && !isTyping) {
+          const isTyping = Boolean(a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.isContentEditable));
+          const hasPendingCmt = Boolean(ui.drawerTaskId && document.querySelector('#drawer .cmt-pending-bar:not([hidden])'));
+          if (!dlg.open && !isTyping && !hasPendingCmt) {
             render();
           }
         }

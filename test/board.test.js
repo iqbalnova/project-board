@@ -441,6 +441,156 @@ describe('Project Board — Security, Backlog, Soft-Delete, MCP & Concurrency', 
     assert.equal(delFe.data.tasks.find((t) => t.id === card.id).status, 'todo');
   });
 
+  it('uploads images/files with magic-byte validation, enforces tenant isolation, sanitizes rich Notion HTML, and persists comment attachments', async () => {
+    const adminAuth = basic('admin', 'admin-secret');
+    const dev2Auth = basic('dev2', 'devpass456');
+
+    // Minimal valid WebP header (RIFF....WEBP)
+    const fakeWebp = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBP'), Buffer.from('VP8 ')]);
+    const upOk = await fetch(`${BASE}/api/uploads`, {
+      method: 'POST',
+      headers: {
+        Authorization: adminAuth,
+        'X-Tenant': 'internal-secret',
+        'Content-Type': 'image/webp',
+        'X-Filename': encodeURIComponent('wireframe login.webp'),
+      },
+      body: fakeWebp,
+    });
+    assert.equal(upOk.status, 200);
+    const upData = await upOk.json();
+    assert.equal(upData.ok, true);
+    assert.equal(upData.isImage, true);
+    assert.ok(upData.url.startsWith('/api/files/internal-secret/'));
+
+    // Authorized admin can fetch uploaded image with ETag + immutable Cache-Control
+    const getOk = await fetch(`${BASE}${upData.url}`, { headers: { Authorization: adminAuth } });
+    assert.equal(getOk.status, 200);
+    assert.equal(getOk.headers.get('content-type'), 'image/webp');
+    assert.ok((getOk.headers.get('content-disposition') || '').includes('inline'));
+    assert.ok(getOk.headers.get('etag'));
+    const fetchedBuf = Buffer.from(await getOk.arrayBuffer());
+    assert.deepEqual(fetchedBuf, fakeWebp);
+
+    // Tenant isolation: dev2 (no access to internal-secret) gets 403
+    const getDenied = await fetch(`${BASE}${upData.url}`, { headers: { Authorization: dev2Auth } });
+    assert.equal(getDenied.status, 403);
+
+    // Spoofed PNG magic bytes -> 400
+    const badMagic = await fetch(`${BASE}/api/uploads`, {
+      method: 'POST',
+      headers: { Authorization: adminAuth, 'X-Tenant': 'main', 'Content-Type': 'image/png', 'X-Filename': 'fake.png' },
+      body: Buffer.from('not-a-real-png-at-all'),
+    });
+    assert.equal(badMagic.status, 400);
+
+    // SVG rejected -> 400
+    const badSvg = await fetch(`${BASE}/api/uploads`, {
+      method: 'POST',
+      headers: { Authorization: adminAuth, 'X-Tenant': 'main', 'Content-Type': 'image/svg+xml', 'X-Filename': 'xss.svg' },
+      body: Buffer.from('<svg onload="alert(1)"></svg>'),
+    });
+    assert.equal(badSvg.status, 400);
+
+    // Rich Notion HTML sanitization & persistence on task + comment attachments
+    const st = await apiReq('GET', '/api/state', adminAuth);
+    const phaseId = st.data.phases[0].id;
+    const tCreate = await apiReq('POST', '/api/tasks', adminAuth, { phaseId, title: 'Notion Spec Ticket', status: 'todo' });
+    const card = tCreate.data.tasks.find((t) => t.title === 'Notion Spec Ticket');
+
+    const dirtyHtml = `<h1>Spec</h1><p><strong>Bold</strong> &amp; <em>italic</em></p><table><tr><th>Col</th></tr><tr><td>Val</td></tr></table><img src="${upData.url}" onerror="alert(1)"><script>alert(2)</script><a href="javascript:alert(3)">bad</a>`;
+    const patched = await apiReq('PATCH', `/api/tasks/${card.id}`, adminAuth, { desc: dirtyHtml });
+    assert.equal(patched.status, 200);
+    const savedDesc = patched.data.tasks.find((t) => t.id === card.id).desc;
+    assert.ok(savedDesc.includes('<h1>Spec</h1>'));
+    assert.ok(savedDesc.includes('<strong>Bold</strong>'));
+    assert.ok(savedDesc.includes('<table>'));
+    assert.ok(!savedDesc.includes('<script>'));
+    assert.ok(!/onerror\s*=/i.test(savedDesc));
+    assert.ok(!/javascript:/i.test(savedDesc));
+
+    // Comment with image attachment only (no text required)
+    const cmtRes = await apiReq('POST', `/api/tasks/${card.id}/comments`, adminAuth, {
+      text: '',
+      attachments: [{ id: upData.id, url: upData.url, name: upData.name, mime: upData.mime, size: upData.size, isImage: true }],
+    });
+    assert.equal(cmtRes.status, 200);
+    const savedCard = cmtRes.data.tasks.find((t) => t.id === card.id);
+    assert.equal(savedCard.comments.length, 1);
+    assert.equal(savedCard.comments[0].attachments.length, 1);
+    assert.equal(savedCard.comments[0].attachments[0].url, upData.url);
+  });
+
+  it('signs S3 SigV4 requests using AWS_ENDPOINT_URL_S3 and AWS_USE_PATH_STYLE_ENDPOINT against a mock S3 server', async () => {
+    const createStorageClient = require('../s3');
+    const store = new Map();
+    const seenAuth = [];
+    const mockS3 = http.createServer((req, res) => {
+      seenAuth.push({ method: req.method, url: req.url, auth: req.headers.authorization || '', ct: req.headers['content-type'] || '' });
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks);
+        if (req.method === 'PUT') {
+          store.set(req.url, { body, contentType: req.headers['content-type'] || 'application/octet-stream' });
+          res.writeHead(200, { ETag: '"mock-etag-1"' });
+          res.end();
+        } else if (req.method === 'GET') {
+          const item = store.get(req.url);
+          if (!item) { res.writeHead(404); res.end('NoSuchKey'); return; }
+          res.writeHead(200, { 'Content-Type': item.contentType, ETag: '"mock-etag-1"' });
+          res.end(item.body);
+        } else if (req.method === 'DELETE') {
+          store.delete(req.url);
+          res.writeHead(204);
+          res.end();
+        } else {
+          res.writeHead(405);
+          res.end();
+        }
+      });
+    });
+    await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
+    const s3Port = mockS3.address().port;
+
+    try {
+      const client = createStorageClient({
+        dataDir: tmpDir,
+        env: {
+          AWS_ENDPOINT_URL_S3: `http://127.0.0.1:${s3Port}`,
+          AWS_USE_PATH_STYLE_ENDPOINT: 'true',
+          AWS_DEFAULT_REGION: 'us-east-1',
+          AWS_BUCKET: 'sakala-media',
+          AWS_ACCESS_KEY_ID: 'AKIA_TEST_KEY',
+          AWS_SECRET_ACCESS_KEY: 'SECRET_TEST_VALUE',
+        },
+      });
+
+      assert.equal(client.s3Configured, true);
+      assert.equal(client.usePathStyle, true);
+
+      const payload = Buffer.from('compressed-webp-bytes-123');
+      const putRes = await client.putObject('boards/main/shot 1.webp', payload, 'image/webp');
+      assert.equal(putRes.backend, 's3');
+
+      const got = await client.getObject('boards/main/shot 1.webp');
+      assert.ok(got);
+      assert.deepEqual(got.buffer, payload);
+      assert.equal(got.contentType, 'image/webp');
+
+      await client.deleteObject('boards/main/shot 1.webp');
+      const afterDel = await client.getObject('boards/main/shot 1.webp');
+      assert.equal(afterDel, null);
+
+      assert.equal(seenAuth.length, 4);
+      assert.ok(seenAuth[0].url.startsWith('/sakala-media/boards/main/'));
+      assert.ok(seenAuth[0].auth.startsWith('AWS4-HMAC-SHA256 Credential=AKIA_TEST_KEY/'));
+      assert.ok(seenAuth[0].auth.includes('/us-east-1/s3/aws4_request'));
+    } finally {
+      await new Promise((resolve) => mockS3.close(resolve));
+    }
+  });
+
   it('rate limits brute-force login attempts with 429', async () => {
     let hit429 = false;
     for (let i = 0; i < 8; i++) {
