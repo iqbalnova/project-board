@@ -1215,6 +1215,16 @@ select.phase-status-sel.st-done { color: var(--done); background-color: var(--do
   background: var(--active-bg);
   border: 1px solid color-mix(in srgb, var(--active) 26%, transparent);
 }
+.mention-role-tag.is-all {
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
+}
+.mention-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+}
 .mention-empty {
   padding: 10px;
   text-align: center;
@@ -1233,6 +1243,11 @@ select.phase-status-sel.st-done { color: var(--done); background-color: var(--do
 .mention-pill.is-me {
   color: #fff;
   background: var(--active);
+}
+.mention-pill.is-all {
+  color: var(--warn);
+  background: var(--warn-bg);
+  border: 1px solid color-mix(in srgb, var(--warn) 30%, transparent);
 }
 .inbox-mention-tag {
   font-size: 10px;

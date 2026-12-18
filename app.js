@@ -307,9 +307,12 @@
         const lead = chunk.slice(0, atPos);
         const tag = chunk.slice(atPos);
         const uname = tag.slice(1);
+        const unameLower = uname.toLowerCase();
         if (lead) frag.append(document.createTextNode(lead));
-        if (knownUsers.has(uname.toLowerCase())) {
-          const isMe = Boolean(meLower && uname.toLowerCase() === meLower);
+        if (unameLower === 'all') {
+          frag.append(h('span', { class: 'mention-pill is-all', title: 'Menyebut semua anggota project' }, '@all'));
+        } else if (knownUsers.has(unameLower)) {
+          const isMe = Boolean(meLower && unameLower === meLower);
           frag.append(h('span', { class: 'mention-pill' + (isMe ? ' is-me' : ''), title: `Menyebut ${uname}` }, tag));
         } else {
           frag.append(document.createTextNode(tag));
@@ -1583,8 +1586,11 @@
       },
     });
 
-    // @Mention autocomplete (semua anggota project ini + Super Admin / Administrator)
-    const mentionList = mentionableDirectory();
+    // @Mention autocomplete (@all + semua anggota project ini + Super Admin / Administrator)
+    const mentionList = [
+      { username: 'all', role: 'all', sub: 'Semua anggota project' },
+      ...mentionableDirectory(),
+    ];
     const mentionMenu = h('div', { class: 'mention-menu', hidden: true });
     let mentionOpen = false;
     let mentionQuery = '';
@@ -1596,6 +1602,7 @@
       if (!q) return mentionList;
       return mentionList.filter((u) =>
         u.username.toLowerCase().includes(q) ||
+        (u.role === 'all' && ('semua'.includes(q) || 'everyone'.includes(q) || 'tim'.includes(q))) ||
         (u.role === 'superadmin' && ('admin'.includes(q) || 'superadmin'.includes(q) || 'administrator'.includes(q))),
       );
     }
@@ -1638,8 +1645,11 @@
             insertMention(u.username);
           },
         },
-        h('span', { class: 'comment-avatar ' + avatarTone(u.username) }, initials(u.username)),
-        h('span', { class: 'mention-uname' }, `@${u.username}`),
+        h('span', { class: 'comment-avatar ' + (u.role === 'all' ? 'tone-amber' : avatarTone(u.username)) }, u.role === 'all' ? '👥' : initials(u.username)),
+        h('span', { class: 'mention-uname' },
+          `@${u.username}`,
+          u.sub && h('small', { class: 'mention-sub' }, ` · ${u.sub}`)),
+        u.role === 'all' && h('span', { class: 'mention-role-tag is-all' }, 'Semua'),
         u.role === 'superadmin' && h('span', { class: 'mention-role-tag' }, 'Admin'))),
       );
     }

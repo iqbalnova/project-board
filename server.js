@@ -1092,7 +1092,10 @@ function buildTeamsAdaptiveCard({ tenant, logEntry, parsed, task, phaseName, bas
     : (Array.isArray(logEntry.assignees) ? logEntry.assignees : []);
   if (pics.length) facts.push({ title: 'PIC', value: pics.join(', ') });
   if (Array.isArray(logEntry.mentions) && logEntry.mentions.length) {
-    facts.push({ title: 'Mention', value: logEntry.mentions.map((u) => `@${u}`).join(', ') });
+    facts.push({
+      title: 'Mention',
+      value: logEntry.mentions.map((u) => (u === 'all' ? '@all (Semua anggota)' : `@${u}`)).join(', '),
+    });
   }
   if (task && task.due) facts.push({ title: 'Deadline', value: task.due });
   if (facts.length) {
@@ -1612,7 +1615,15 @@ function extractMentions(text, tenantSlug) {
   const re = /(?:^|[\s(])@([a-zA-Z0-9._-]{1,60})/g;
   let m;
   while ((m = re.exec(text)) !== null) {
-    const canon = byLower.get(m[1].toLowerCase());
+    const tokenLower = m[1].toLowerCase();
+    if (tokenLower === 'all') {
+      if (!seen.has('all')) {
+        seen.add('all');
+        found.push('all');
+      }
+      continue;
+    }
+    const canon = byLower.get(tokenLower);
     if (canon && !seen.has(canon)) {
       seen.add(canon);
       found.push(canon);
@@ -2224,13 +2235,15 @@ function queryNotifications({ user, scope = 'project', kind = 'all', q = '', lim
       const actor = parsed.actor || l.by || '';
       const isPic = Boolean(userLower && pics.some((p) => p.toLowerCase() === userLower));
       const isCommenter = Boolean(userLower && task && Array.isArray(task.comments) && task.comments.some((c) => (c.user || '').toLowerCase() === userLower));
+      const mentionsArr = Array.isArray(l.mentions) ? l.mentions : [];
+      const isByMe = Boolean(userLower && actor.toLowerCase() === userLower);
       const isMentioned = Boolean(
         userLower && (
-          (Array.isArray(l.mentions) && l.mentions.some((m) => m.toLowerCase() === userLower)) ||
+          mentionsArr.some((m) => m.toLowerCase() === userLower) ||
+          (mentionsArr.includes('all') && !isByMe) ||
           (userWordRe && userWordRe.test(l.text || ''))
         ),
       );
-      const isByMe = Boolean(userLower && actor.toLowerCase() === userLower);
       const isRelatedToMe = isPic || isCommenter || isMentioned || isByMe;
 
       if (scope === 'mine' && !isRelatedToMe) continue;

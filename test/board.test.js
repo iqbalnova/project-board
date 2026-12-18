@@ -850,6 +850,19 @@ describe('Project Board — Security, Backlog, Soft-Delete, MCP & Concurrency', 
     assert.ok(mItem);
     assert.equal(mItem.isMentioned, true);
     assert.deepEqual(mItem.mentions, ['admin', 'dev2']);
+
+    // @all broadcasts mention to every member & admin in the project (excluding sender self-mention badge)
+    const allRes = await apiReq('POST', `/api/tasks/${card.id}/comments`, adminAuth, {
+      text: 'Halo @all rilis sore ini jam 16.00 ya!',
+    }, { 'X-Tenant': slug });
+    assert.equal(allRes.status, 200);
+    const allCmt = allRes.data.tasks.find((t) => t.id === card.id).comments[1];
+    assert.deepEqual(allCmt.mentions, ['all']);
+
+    const dev2Mine = await apiReq('GET', '/api/notifications?scope=mine', dev2Auth, null, { 'X-Tenant': slug });
+    const allNotif = dev2Mine.data.items.find((x) => x.taskId === card.id && Array.isArray(x.mentions) && x.mentions.includes('all'));
+    assert.ok(allNotif);
+    assert.equal(allNotif.isMentioned, true);
   });
 
   it('rate limits brute-force login attempts with 429', async () => {
