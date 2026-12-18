@@ -464,6 +464,8 @@ function normalize(d) {
       assignees: Array.isArray(l.assignees) ? l.assignees.map((x) => str(x, 60)).filter(Boolean) : [],
       ...(typeof l.coalesceKey === 'string' && l.coalesceKey ? { coalesceKey: str(l.coalesceKey, 40) } : {}),
       ...(Array.isArray(l.fields) && l.fields.length ? { fields: l.fields.map((x) => str(x, 40)).filter(Boolean) } : {}),
+      ...(typeof l.phaseId === 'string' && l.phaseId ? { phaseId: str(l.phaseId, 60) } : {}),
+      ...(typeof l.initialRange === 'string' && l.initialRange ? { initialRange: str(l.initialRange, 40) } : {}),
     }));
   const projectDesc = str(d.projectDesc, 2000);
   const projectLinks = Array.isArray(d.projectLinks)
@@ -1145,9 +1147,234 @@ async function postToTeamsWebhook(url, payload) {
 }
 
 const teamsStatusTimers = new Map();
-const teamsDetailTimers = new Map();
-const DETAIL_LOG_COALESCE_MS = 5 * 60 * 1000; // Gabungkan edit detail card yang sama oleh user yang sama dalam 5 menit jadi 1 log
-const DEFAULT_DETAIL_DEBOUNCE_SEC = 20;
+const teamsProjectBuckets = new Map();
+const DETAIL_LOG_COALESCE_MS = 5 * 60 * 1000; // Gabungkan edit detail/phase beruntun pada item yang sama dalam 5 menit jadi 1 log
+const DEFAULT_BATCH_DEBOUNCE_SEC = 15; // Jeda anti-spam untuk phase/task/grouping ke Teams
+const DEFAULT_URGENT_DEBOUNCE_MS = 5000; // Jeda singkat untuk blocker/comment/cr agar cepat tapi tetap tergabung jika berturut-turut
+const MAX_BATCH_WAIT_MS = 60 * 1000; // Batas tunggu maksimal sebelum batch dikirim ke Teams
+
+function buildTeamsGroupedCard({ tenant, items, totalEvents, baseUrl }) {
+  const kindMeta = {
+    blocker: { icon: '🔴', label: 'Pembaruan Blocker', color: 'Attention' },
+    comment: { icon: '💬', label: 'Komentar Baru', color: 'Accent' },
+    cr: { icon: '🟠', label: 'Change Request', color: 'Warning' },
+    status: { icon: '🔄', label: 'Pembaruan Status', color: 'Good' },
+    task: { icon: '📋', label: 'Pembaruan Task', color: 'Default' },
+    phase: { icon: '📅', label: 'Pembaruan Timeline', color: 'Accent' },
+  };
+  const uniqueKinds = Array.from(new Set(items.map((it) => it.parsed.kind)));
+  const km = uniqueKinds.length === 1 && kindMeta[uniqueKinds[0]]
+    ? kindMeta[uniqueKinds[0]]
+    : { icon: '🔔', label: 'Ringkasan Pembaruan Board', color: 'Accent' };
+
+  const actors = Array.from(new Set(items.map((it) => it.parsed.actor || it.logEntry.by || 'Tim').filter(Boolean)));
+  const actorTxt = actors.length <= 2 ? actors.join(', ') : `${actors.slice(0, 2).join(', ')} +${actors.length - 2} lainnya`;
+  const countSub = totalEvents > items.length
+    ? `${totalEvents} perubahan pada ${items.length} item oleh ${actorTxt} (digabung otomatis)`
+    : `${items.length} perubahan oleh ${actorTxt} (digabung otomatis)`;
+
+  const MAX_LINES = 10;
+  const shown = items.slice(0, MAX_LINES);
+  const lines = shown.map((it) => {
+    const p = it.parsed;
+    const tName = p.target || (it.task && it.task.title) || '';
+    const detail = p.detail || '';
+    const prefixIcon = (kindMeta[p.kind] && kindMeta[p.kind].icon) || '•';
+    const actPrefix = actors.length > 1 ? ` (${p.actor || it.logEntry.by || 'Tim'})` : '';
+    if (p.kind === 'phase') {
+      return `${prefixIcon} **${tName || 'Timeline'}**${detail ? ` — ${detail}` : ` (${p.action})`}${actPrefix}`;
+    }
+    if (p.kind === 'status' && tName) {
+      return `${prefixIcon} **${tName}** → **${detail || p.toStatus}**${actPrefix}`;
+    }
+    if (tName && detail) {
+      return `${prefixIcon} **${tName}** — ${p.action}: ${str(detail, 90)}${actPrefix}`;
+    }
+    if (tName) {
+      return `${prefixIcon} **${tName}** — ${p.action}${actPrefix}`;
+    }
+    return `${prefixIcon} ${str(it.logEntry.text, 110)}`;
+  });
+  if (items.length > MAX_LINES) {
+    lines.push(`…dan ${items.length - MAX_LINES} pembaruan lainnya.`);
+  }
+
+  const body = [
+    {
+      type: 'TextBlock',
+      text: `${km.icon} ${items.length} ${km.label} · ${tenant.name}`,
+      weight: 'Bolder',
+      size: 'Small',
+      color: km.color,
+      wrap: true,
+    },
+    {
+      type: 'TextBlock',
+      text: countSub,
+      isSubtle: true,
+      size: 'Small',
+      spacing: 'None',
+      wrap: true,
+    },
+    {
+      type: 'Container',
+      style: 'emphasis',
+      spacing: 'Small',
+      items: lines.map((line, i) => ({
+        type: 'TextBlock',
+        text: line,
+        wrap: true,
+        spacing: i === 0 ? 'None' : 'Small',
+      })),
+    },
+  ];
+
+  const cleanBase = str(baseUrl || process.env.PUBLIC_URL || '', 300).replace(/\/+$/, '');
+  const actions = [];
+  if (cleanBase && /^https?:\/\//i.test(cleanBase)) {
+    const viewPath = uniqueKinds.length === 1 && uniqueKinds[0] === 'phase' ? 'timeline' : 'kanban';
+    actions.push({
+      type: 'Action.OpenUrl',
+      title: `Buka ${tenant.name} ↗`,
+      url: `${cleanBase}/${tenant.slug}/${viewPath}`,
+    });
+  }
+
+  return {
+    type: 'message',
+    attachments: [
+      {
+        contentType: 'application/vnd.microsoft.card.adaptive',
+        contentUrl: null,
+        content: {
+          $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
+          type: 'AdaptiveCard',
+          version: '1.4',
+          body,
+          ...(actions.length ? { actions } : {}),
+        },
+      },
+    ],
+  };
+}
+
+function flushTeamsBucket(tenantSlug) {
+  const bucket = teamsProjectBuckets.get(tenantSlug);
+  if (!bucket) return;
+  clearTimeout(bucket.timer);
+  teamsProjectBuckets.delete(tenantSlug);
+  const tenant = store.tenants[tenantSlug];
+  if (!tenant || !tenant.board) return;
+  const cfg = tenant.board.teamsWebhook;
+  if (!cfg || !cfg.enabled || !cfg.url) return;
+  const items = Array.from(bucket.items.values());
+  if (!items.length) return;
+
+  if (items.length === 1) {
+    const single = items[0];
+    const liveTask = single.task && single.task.id
+      ? (tenant.board.tasks || []).find((x) => x.id === single.task.id) || single.task
+      : null;
+    sendTeamsCardNow(tenantSlug, cfg, single.logEntry, single.parsed, liveTask);
+    return;
+  }
+
+  const payload = buildTeamsGroupedCard({
+    tenant,
+    items,
+    totalEvents: bucket.totalEvents,
+    baseUrl: cfg.publicUrl || '',
+  });
+  postToTeamsWebhook(cfg.url, payload).catch((err) => {
+    console.error(`[Teams Webhook] Gagal kirim ringkasan grup untuk project "${tenantSlug}":`, err.message);
+  });
+}
+
+function resolveTeamsBatchDelayMs(kind, cfg, meta) {
+  const isUrgent = kind === 'blocker' || kind === 'comment' || kind === 'cr';
+  if (isUrgent) {
+    const envUrg = Number(process.env.TEAMS_URGENT_DEBOUNCE_MS);
+    if (Number.isFinite(envUrg) && envUrg >= 0) return envUrg;
+    return DEFAULT_URGENT_DEBOUNCE_MS;
+  }
+  const envBatch = Number(process.env.TEAMS_BATCH_DEBOUNCE_MS || (meta && meta.coalesceKey === 'task_detail' ? process.env.DETAIL_DEBOUNCE_MS : NaN));
+  if (Number.isFinite(envBatch) && envBatch >= 0) return envBatch;
+  const cfgSec = Number.isFinite(cfg.debounceSec) ? cfg.debounceSec : DEFAULT_TEAMS_DEBOUNCE_SEC;
+  return Math.max(DEFAULT_BATCH_DEBOUNCE_SEC, cfgSec) * 1000;
+}
+
+function enqueueTeamsBatch(tenantSlug, cfg, logEntry, parsed, task, meta = null, delayOverrideMs = null) {
+  let bucket = teamsProjectBuckets.get(tenantSlug);
+  if (!bucket) {
+    bucket = { items: new Map(), totalEvents: 0, firstAt: Date.now(), timer: null };
+    teamsProjectBuckets.set(tenantSlug, bucket);
+  }
+  bucket.totalEvents++;
+
+  // Kunci dedupe agar edit berulang pada phase / task yang sama tergabung jadi 1 baris ringkas
+  let itemKey;
+  if (meta && meta.coalesceKey === 'phase_update' && meta.phaseId) {
+    itemKey = `phase:${meta.phaseId}`;
+  } else if (meta && meta.coalesceKey === 'task_detail' && task && task.id) {
+    itemKey = `task_detail:${task.id}:${logEntry.by || ''}`;
+  } else if (parsed.kind === 'status' && task && task.id) {
+    itemKey = `status:${task.id}`;
+  } else {
+    itemKey = `${parsed.kind}:${task ? task.id : ''}:${Date.now()}:${bucket.totalEvents}`;
+  }
+
+  const prev = bucket.items.get(itemKey);
+  let mergedParsed = parsed;
+  if (prev && meta && meta.coalesceKey === 'task_detail') {
+    const fields = new Set([...(prev.fields || []), ...(meta.detailField ? [meta.detailField] : []), ...(Array.isArray(logEntry.fields) ? logEntry.fields : [])]);
+    const fieldList = Array.from(fields);
+    mergedParsed = {
+      ...parsed,
+      kind: 'task',
+      action: fieldList.length > 1 ? 'memperbarui detail' : parsed.action,
+      target: (task && task.title) || parsed.target,
+      detail: fieldList.length > 1 ? `Diperbarui: ${fieldList.join(', ')}` : (parsed.detail || (fieldList[0] ? `Diperbarui: ${fieldList[0]}` : '')),
+    };
+    bucket.items.set(itemKey, { logEntry, parsed: mergedParsed, task, fields });
+  } else if (prev && meta && meta.coalesceKey === 'phase_update') {
+    const initRange = prev.initialRange || meta.prevRange || '';
+    const nextRange = meta.nextRange || '';
+    const detailTxt = initRange && nextRange && initRange !== nextRange
+      ? `${initRange} → ${nextRange}`
+      : (parsed.detail || nextRange);
+    mergedParsed = {
+      ...parsed,
+      kind: 'phase',
+      target: meta.phaseName || parsed.target,
+      detail: detailTxt,
+    };
+    bucket.items.set(itemKey, { logEntry, parsed: mergedParsed, task: null, initialRange: initRange });
+  } else {
+    const initFields = meta && meta.coalesceKey === 'task_detail'
+      ? new Set([...(meta.detailField ? [meta.detailField] : []), ...(Array.isArray(logEntry.fields) ? logEntry.fields : [])])
+      : null;
+    bucket.items.set(itemKey, {
+      logEntry,
+      parsed: mergedParsed,
+      task,
+      ...(initFields ? { fields: initFields } : {}),
+      ...(meta && meta.prevRange ? { initialRange: meta.prevRange } : {}),
+    });
+  }
+
+  const baseDelay = delayOverrideMs !== null ? delayOverrideMs : resolveTeamsBatchDelayMs(parsed.kind, cfg, meta);
+  const elapsed = Date.now() - bucket.firstAt;
+  const remainingCap = Math.max(0, MAX_BATCH_WAIT_MS - elapsed);
+  const waitMs = Math.min(baseDelay, remainingCap);
+
+  clearTimeout(bucket.timer);
+  if (waitMs <= 0) {
+    setImmediate(() => flushTeamsBucket(tenantSlug));
+    return;
+  }
+  bucket.timer = setTimeout(() => flushTeamsBucket(tenantSlug), waitMs);
+  if (bucket.timer.unref) bucket.timer.unref();
+}
 
 function shouldNotifyStatusColumn(cfg, statusId) {
   if (!statusId) return false;
@@ -1186,47 +1413,7 @@ function dispatchTeamsNotification(tenantSlug, logEntry, task, prevStatus = '', 
   const allowedEvents = Array.isArray(cfg.events) ? cfg.events : DEFAULT_TEAMS_EVENTS;
   if (!allowedEvents.includes(parsed.kind)) return;
 
-  if (meta && meta.coalesceKey === 'task_detail' && task && task.id) {
-    const envMs = Number(process.env.DETAIL_DEBOUNCE_MS);
-    const debounceMs = Number.isFinite(envMs) && envMs >= 0
-      ? envMs
-      : Math.max(DEFAULT_DETAIL_DEBOUNCE_SEC, Number.isFinite(cfg.debounceSec) ? cfg.debounceSec : DEFAULT_TEAMS_DEBOUNCE_SEC) * 1000;
-    const key = `${tenantSlug}:${task.id}:${logEntry.by || ''}`;
-    const existing = teamsDetailTimers.get(key);
-    if (existing) clearTimeout(existing.timer);
-    const fields = existing ? existing.fields : new Set();
-    if (meta.detailField) fields.add(meta.detailField);
-    if (Array.isArray(logEntry.fields)) logEntry.fields.forEach((f) => fields.add(f));
-
-    const fire = () => {
-      teamsDetailTimers.delete(key);
-      const liveTenant = store.tenants[tenantSlug];
-      if (!liveTenant || !liveTenant.board) return;
-      const liveCfg = liveTenant.board.teamsWebhook;
-      if (!liveCfg || !liveCfg.enabled || !liveCfg.url) return;
-      const liveTask = (liveTenant.board.tasks || []).find((x) => x.id === task.id);
-      if (!liveTask) return;
-      const fieldList = Array.from(fields);
-      const finalParsed = {
-        ...parsed,
-        kind: 'task',
-        action: fieldList.length > 1 ? 'memperbarui detail' : parsed.action,
-        target: liveTask.title,
-        detail: fieldList.length > 1 ? `Diperbarui: ${fieldList.join(', ')}` : (parsed.detail || (fieldList[0] ? `Diperbarui: ${fieldList[0]}` : '')),
-      };
-      sendTeamsCardNow(tenantSlug, liveCfg, logEntry, finalParsed, liveTask);
-    };
-
-    if (debounceMs <= 0) {
-      setImmediate(fire);
-      return;
-    }
-    const timer = setTimeout(fire, debounceMs);
-    if (timer.unref) timer.unref();
-    teamsDetailTimers.set(key, { fields, timer });
-    return;
-  }
-
+  // Status card: jalankan debounce per-card dulu (batalkan jika dikembalikan ke status awal), lalu gabungkan ke antrian grup jika ada
   if (parsed.kind === 'status' && task && task.id) {
     const debounceMs = Math.max(0, Math.min(60, Number.isFinite(cfg.debounceSec) ? cfg.debounceSec : DEFAULT_TEAMS_DEBOUNCE_SEC)) * 1000;
     const key = `${tenantSlug}:${task.id}`;
@@ -1234,15 +1421,7 @@ function dispatchTeamsNotification(tenantSlug, logEntry, task, prevStatus = '', 
     if (existing) clearTimeout(existing.timer);
     const initialStatus = existing ? existing.initialStatus : (prevStatus || '');
 
-    if (debounceMs <= 0) {
-      teamsStatusTimers.delete(key);
-      if (initialStatus && task.status === initialStatus) return;
-      if (!shouldNotifyStatusColumn(cfg, task.status)) return;
-      setImmediate(() => sendTeamsCardNow(tenantSlug, cfg, logEntry, parsed, task));
-      return;
-    }
-
-    const timer = setTimeout(() => {
+    const finalizeStatus = () => {
       teamsStatusTimers.delete(key);
       const liveTenant = store.tenants[tenantSlug];
       if (!liveTenant || !liveTenant.board) return;
@@ -1257,14 +1436,27 @@ function dispatchTeamsNotification(tenantSlug, logEntry, task, prevStatus = '', 
         toStatus: liveTask.status,
         detail: columnLabel(liveTenant.board, liveTask.status),
       };
-      sendTeamsCardNow(tenantSlug, liveCfg, logEntry, finalParsed, liveTask);
-    }, debounceMs);
+      // Jika sudah ada batch notif lain yang menunggu di project ini, ikut digabung dalam 1 kartu!
+      if (teamsProjectBuckets.has(tenantSlug)) {
+        enqueueTeamsBatch(tenantSlug, liveCfg, logEntry, finalParsed, liveTask, meta, Math.min(1500, debounceMs));
+      } else {
+        sendTeamsCardNow(tenantSlug, liveCfg, logEntry, finalParsed, liveTask);
+      }
+    };
+
+    if (debounceMs <= 0) {
+      setImmediate(finalizeStatus);
+      return;
+    }
+
+    const timer = setTimeout(finalizeStatus, debounceMs);
     if (timer.unref) timer.unref();
     teamsStatusTimers.set(key, { initialStatus, timer });
     return;
   }
 
-  setImmediate(() => sendTeamsCardNow(tenantSlug, cfg, logEntry, parsed, task));
+  // Semua event lain (phase/timeline, task detail, task baru, blocker, comment, cr) masuk antrian debounce & grouping per project
+  enqueueTeamsBatch(tenantSlug, cfg, logEntry, parsed, task, meta);
 }
 
 function addLog(text, user, taskId = null, meta = null) {
@@ -1279,6 +1471,37 @@ function addLog(text, user, taskId = null, meta = null) {
   const assignees = task && Array.isArray(task.assignees) ? [...task.assignees] : [];
   const coalesceKey = meta && meta.coalesceKey ? String(meta.coalesceKey) : '';
   const detailField = meta && meta.detailField ? String(meta.detailField) : '';
+  const phaseId = meta && meta.phaseId ? String(meta.phaseId) : '';
+
+  // Gabungkan edit timeline/phase beruntun pada phase yang sama (oleh user yang sama dalam 5 menit) menjadi 1 log saja
+  if (coalesceKey === 'phase_update' && phaseId && Array.isArray(board.log)) {
+    const cutoff = Date.now() - DETAIL_LOG_COALESCE_MS;
+    const existIdx = board.log.findIndex((e) =>
+      e && e.coalesceKey === 'phase_update' &&
+      e.phaseId === phaseId &&
+      (e.by || '') === actor &&
+      (e.via || '') === via &&
+      Date.parse(e.ts || '') >= cutoff,
+    );
+    if (existIdx >= 0) {
+      const existing = board.log[existIdx];
+      const initRange = existing.initialRange || (meta && meta.prevRange) || '';
+      const nextRange = (meta && meta.nextRange) || '';
+      existing.initialRange = initRange;
+      existing.ts = now();
+      const pName = (meta && meta.phaseName) || 'Phase';
+      const summaryText = initRange && nextRange && initRange !== nextRange
+        ? `Timeline "${pName}" berubah: ${initRange} menjadi ${nextRange}`
+        : text;
+      existing.text = summaryText + suffix;
+      if (existIdx > 0) {
+        board.log.splice(existIdx, 1);
+        board.log.unshift(existing);
+      }
+      dispatchTeamsNotification(ctx.tenantSlug, existing, null, '', { ...meta, prevRange: initRange });
+      return;
+    }
+  }
 
   // Gabungkan edit detail beruntun pada card yang sama (oleh user yang sama dalam 5 menit) menjadi 1 log saja
   if (coalesceKey === 'task_detail' && taskId && Array.isArray(board.log)) {
@@ -1320,6 +1543,8 @@ function addLog(text, user, taskId = null, meta = null) {
     assignees,
     ...(coalesceKey ? { coalesceKey } : {}),
     ...(detailField ? { fields: [detailField] } : {}),
+    ...(phaseId ? { phaseId } : {}),
+    ...(meta && meta.prevRange ? { initialRange: meta.prevRange } : {}),
   };
   board.log.unshift(entry);
   if (board.log.length > LOG_LIMIT) board.log.length = LOG_LIMIT;
@@ -2387,9 +2612,16 @@ route('PATCH', '/api/phases/:id', ({ params, body, user }) => {
   let cascaded = 0;
   if (body.cascade && delta !== 0) { shiftLater(p, delta); cascaded = delta; }
   Object.assign(p, f);
+  const nextRange = `${p.start} → ${p.end}`;
   addLog(moved
-    ? `Timeline "${p.name}" berubah: ${old} menjadi ${p.start} → ${p.end}${cascaded ? `; phase berikutnya digeser ${cascaded > 0 ? '+' : ''}${cascaded} hari` : ''}`
-    : `Phase "${p.name}" diperbarui`, user);
+    ? `Timeline "${p.name}" berubah: ${old} menjadi ${nextRange}${cascaded ? `; phase berikutnya digeser ${cascaded > 0 ? '+' : ''}${cascaded} hari` : ''}`
+    : `Phase "${p.name}" diperbarui`, user, null, {
+    coalesceKey: 'phase_update',
+    phaseId: p.id,
+    phaseName: p.name,
+    prevRange: moved ? old : '',
+    nextRange: moved ? nextRange : '',
+  });
   return saved(user);
 });
 
@@ -2616,6 +2848,28 @@ route('POST', '/api/tasks/:id/comments', ({ params, body, user }) => {
     ? `Komentar pada "${t.title}": "${str(text, 80)}"`
     : `Komentar pada "${t.title}": "Melampirkan ${attachments.length} file"`;
   addLog(logMsg, sender, t.id);
+  return saved(user);
+});
+
+route('DELETE', '/api/tasks/:id/comments/:cid/attachments/:aid', async ({ params, user }) => {
+  const board = getBoard();
+  const slug = getTenantSlug();
+  const t = mustTask(params.id);
+  const c = (t.comments || []).find((x) => x.id === params.cid);
+  if (!c) throw notFound('Komentar tidak ditemukan');
+  const list = Array.isArray(c.attachments) ? c.attachments : [];
+  const targetAtt = list.find((a) => a && a.id === params.aid);
+  if (!targetAtt) throw notFound('Lampiran komentar tidak ditemukan');
+  const removedKeys = extractTenantMediaKeys('', [targetAtt], slug);
+  c.attachments = list.filter((a) => a && a.id !== params.aid);
+  // Jika komentar tidak punya teks dan lampirannya habis, sekalian bersihkan komentarnya
+  if (!str(c.text, 1000) && c.attachments.length === 0) {
+    t.comments = (t.comments || []).filter((x) => x.id !== params.cid);
+  }
+  stampTaskTouch(t, false);
+  if (removedKeys.size > 0) {
+    await cleanupUnreferencedMedia(board, slug, removedKeys);
+  }
   return saved(user);
 });
 

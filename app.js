@@ -1609,25 +1609,38 @@
       h('button', { type: 'submit', class: 'btn xs primary' }, 'Kirim')),
     cmtFileIn);
 
-    const renderCommentAtts = (atts) => {
+    const renderCommentAtts = (c) => {
+      const atts = c && c.attachments;
       if (!Array.isArray(atts) || !atts.length) return null;
       return h('div', { class: 'cmt-att-list' },
-        atts.map((att) => att.isImage
-          ? h('button', {
-              type: 'button',
-              class: 'cmt-att-img-btn',
-              title: `${att.name} — klik untuk perbesar`,
-              onclick: () => NE && NE.openLightbox(att.url, att.name),
-            }, h('img', { src: att.url, alt: att.name, class: 'cmt-att-img', loading: 'lazy' }))
-          : h('a', {
-              href: att.url,
-              target: '_blank',
-              rel: 'noopener noreferrer',
-              class: 'cmt-att-file',
-            },
-            h('span', {}, '📎'),
-            h('span', { class: 'cmt-att-fname' }, att.name),
-            att.size && NE && h('span', { class: 'muted' }, NE.formatBytes(att.size)))));
+        atts.map((att) => h('div', { class: 'cmt-att-item' + (att.isImage ? ' is-img' : '') },
+          att.isImage
+            ? h('button', {
+                type: 'button',
+                class: 'cmt-att-img-btn',
+                title: `${att.name} — klik untuk perbesar`,
+                onclick: () => NE && NE.openLightbox(att.url, att.name),
+              }, h('img', { src: att.url, alt: att.name, class: 'cmt-att-img', loading: 'lazy' }))
+            : h('a', {
+                href: att.url,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                class: 'cmt-att-file',
+              },
+              h('span', {}, '📎'),
+              h('span', { class: 'cmt-att-fname' }, att.name),
+              att.size && NE && h('span', { class: 'muted' }, NE.formatBytes(att.size))),
+          h('button', {
+            type: 'button',
+            class: 'cmt-att-del',
+            title: 'Hapus lampiran ini dari komentar & storage',
+            onclick: safe(async (e) => {
+              e.stopPropagation();
+              if (!confirm(`Hapus "${att.name}" dari komentar & storage?`)) return;
+              await mutate('DELETE', `/api/tasks/${t.id}/comments/${c.id}/attachments/${att.id}`, {});
+              toast('Lampiran dihapus dari komentar & storage');
+            }),
+          }, '×'))));
     };
 
     const commentSec = h('div', { class: 'nt-comments' },
@@ -1644,13 +1657,15 @@
                   mcpBadge(c.via, c.agent),
                   h('time', { class: 'comment-time' }, fmtTime(c.ts)),
                   h('button', {
-                    type: 'button', class: 'comment-del', title: 'Hapus komentar',
+                    type: 'button',
+                    class: 'comment-del',
+                    title: (c.attachments && c.attachments.length) ? 'Hapus komentar & lampirannya dari storage' : 'Hapus komentar',
                     onclick: safe(async () => {
                       await mutate('DELETE', `/api/tasks/${t.id}/comments/${c.id}`);
                     }),
                   }, '×')),
                 c.text && h('div', { class: 'comment-text' }, renderLinkedText(c.text)),
-                renderCommentAtts(c.attachments)))))
+                renderCommentAtts(c)))))
         : h('div', { class: 'muted small' }, 'Belum ada komentar. Bisa ketik atau langsung Ctrl+V screenshot.'),
       commentForm);
 
@@ -2072,7 +2087,7 @@
             h('span', { class: 'col-mgr-dot col-clr-' + (c.color || 'neutral') }),
             h('span', {}, c.label));
         })),
-      h('small', { class: 'muted' }, 'Jika card digeser beberapa kali cepat atau dikembalikan dalam masa debounce, hanya status akhirnya yang dikirim (tidak spam).'));
+      h('small', { class: 'muted' }, 'Semua notifikasi Teams otomatis di-debounce & digabung menjadi 1 ringkasan jika ada banyak perubahan beruntun (timeline/phase, detail task, maupun geser kolom) agar tidak menimpa chat penting tim.'));
 
     const teamsEventChecks = h('div', { class: 'teams-events-grid' },
       TEAMS_EVENT_OPTS.map(([evKey, evLbl, evHint]) => {

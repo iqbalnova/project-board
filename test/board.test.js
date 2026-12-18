@@ -62,7 +62,9 @@ describe('Project Board — Security, Backlog, Soft-Delete, MCP & Concurrency', 
         LOGIN_RATE_LIMIT: '5',
         MCP_RATE_LIMIT: '120',
         ALLOW_HTTP_WEBHOOK_TEST: '1',
-        DETAIL_DEBOUNCE_MS: '600',
+        DETAIL_DEBOUNCE_MS: '500',
+        TEAMS_BATCH_DEBOUNCE_MS: '500',
+        TEAMS_URGENT_DEBOUNCE_MS: '120',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -633,12 +635,85 @@ describe('Project Board — Security, Backlog, Soft-Delete, MCP & Concurrency', 
       // Before debounce window expires: 0 new Teams cards yet
       assert.equal(received.length, beforeCount);
 
-      // After debounce window (600ms): exactly 1 coalesced Teams Adaptive Card
-      await new Promise((r) => setTimeout(r, 850));
+      // After debounce window (500ms): exactly 1 coalesced Teams Adaptive Card
+      await new Promise((r) => setTimeout(r, 750));
       assert.equal(received.length, beforeCount + 1, '5 rapid detail edits must produce exactly 1 Teams card');
       const bodyStr = JSON.stringify(received[received.length - 1].attachments[0].content.body);
       assert.ok(bodyStr.includes('Detail Debounce Card'));
       assert.ok(bodyStr.includes('Deskripsi') && bodyStr.includes('Deadline'));
+    } finally {
+      await apiReq('PATCH', '/api/admin/tenants/main', adminAuth, {
+        teamsWebhook: { enabled: false, url: '', events: ['blocker', 'comment', 'cr', 'status'] },
+      });
+      await new Promise((resolve) => mockServer.close(resolve));
+    }
+  });
+
+  it('debounces and groups 10 consecutive timeline phase edits into 1 single Teams digest card', async () => {
+    const adminAuth = basic('admin', 'admin-secret');
+    const received = [];
+    const mockServer = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(202, { 'Content-Type': 'text/plain' });
+        res.end('Accepted');
+      });
+    });
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const hookUrl = `http://127.0.0.1:${mockServer.address().port}/teams-phase-group`;
+
+    try {
+      const st0 = await apiReq('GET', '/api/state', adminAuth);
+      const p1 = st0.data.phases[0];
+      const p2Res = await apiReq('POST', '/api/phases', adminAuth, {
+        name: 'Phase 2 Grouping',
+        start: '2026-12-20',
+        end: '2026-12-25',
+        status: 'planned',
+      });
+      const p2 = p2Res.data.phases.find((x) => x.name === 'Phase 2 Grouping');
+      assert.ok(p1 && p2);
+
+      // Aktifkan webhook Teams untuk event phase
+      await apiReq('PATCH', '/api/admin/tenants/main', adminAuth, {
+        teamsWebhook: { enabled: true, url: hookUrl, events: ['phase'], debounceSec: 10, publicUrl: 'https://board.kantor.test' },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const startReceived = received.length;
+
+      // Simulasikan klik ubah jadwal phase 10x berturut-turut (5x Phase 1 + 5x Phase 2)
+      let curEnd1 = p1.end;
+      let curEnd2 = p2.end;
+      const bumpDay = (iso) => new Date(Date.parse(iso + 'T00:00:00Z') + 86400000).toISOString().slice(0, 10);
+      for (let i = 0; i < 5; i++) {
+        curEnd1 = bumpDay(curEnd1);
+        await apiReq('PATCH', `/api/phases/${p1.id}`, adminAuth, { end: curEnd1, cascade: false });
+      }
+      let lastPatch;
+      for (let i = 0; i < 5; i++) {
+        curEnd2 = bumpDay(curEnd2);
+        lastPatch = await apiReq('PATCH', `/api/phases/${p2.id}`, adminAuth, { end: curEnd2, cascade: false });
+      }
+
+      // Log aktivitas juga tergabung: hanya 1 entri per phase (total 2, bukan 10!)
+      const p1Logs = lastPatch.data.log.filter((l) => l.coalesceKey === 'phase_update' && l.phaseId === p1.id);
+      const p2Logs = lastPatch.data.log.filter((l) => l.coalesceKey === 'phase_update' && l.phaseId === p2.id);
+      assert.equal(p1Logs.length, 1, '5 edits on Phase 1 must coalesce into 1 log entry');
+      assert.equal(p2Logs.length, 1, '5 edits on Phase 2 must coalesce into 1 log entry');
+
+      // Sebelum jeda debounce selesai -> 0 kartu dikirim ke Teams
+      assert.equal(received.length, startReceived);
+
+      // Setelah jeda debounce (500ms) -> TEPAT 1 kartu ringkasan grup untuk 10 edit!
+      await new Promise((r) => setTimeout(r, 750));
+      assert.equal(received.length, startReceived + 1, '10 rapid phase edits across 2 phases must send ONLY 1 grouped Teams card');
+      const cardBody = JSON.stringify(received[received.length - 1].attachments[0].content.body);
+      assert.ok(cardBody.includes('2 Pembaruan Timeline'));
+      assert.ok(cardBody.includes('10 perubahan'));
+      assert.ok(cardBody.includes(p1.name));
+      assert.ok(cardBody.includes('Phase 2 Grouping'));
     } finally {
       await apiReq('PATCH', '/api/admin/tenants/main', adminAuth, {
         teamsWebhook: { enabled: false, url: '', events: ['blocker', 'comment', 'cr', 'status'] },
@@ -679,16 +754,39 @@ describe('Project Board — Security, Backlog, Soft-Delete, MCP & Concurrency', 
     const afterDescDel = await fetch(`${BASE}${img1.url}`, { headers: { Authorization: adminAuth } });
     assert.equal(afterDescDel.status, 404, 'Image removed from desc must be deleted from storage');
 
-    // 2. Deleting a comment deletes its attached image from storage
-    const img2 = await uploadImg('shot-comment.webp');
+    // 2. Deleting an individual attachment on a posted comment deletes ONLY that file from storage; deleting entire comment cleans up remaining files
+    const img2a = await uploadImg('shot-comment-a.webp');
+    const img2b = await uploadImg('shot-comment-b.webp');
     const cRes = await apiReq('POST', `/api/tasks/${card.id}/comments`, adminAuth, {
-      text: 'Lampiran screenshot',
-      attachments: [{ id: img2.id, url: img2.url, name: img2.name, mime: img2.mime, size: img2.size, isImage: true }],
+      text: 'Lampiran 2 screenshot',
+      attachments: [
+        { id: img2a.id, url: img2a.url, name: img2a.name, mime: img2a.mime, size: img2a.size, isImage: true },
+        { id: img2b.id, url: img2b.url, name: img2b.name, mime: img2b.mime, size: img2b.size, isImage: true },
+      ],
     });
     const cId = cRes.data.tasks.find((t) => t.id === card.id).comments[0].id;
+    const delOneAtt = await apiReq('DELETE', `/api/tasks/${card.id}/comments/${cId}/attachments/${img2a.id}`, adminAuth, {});
+    assert.equal(delOneAtt.status, 200);
+    const updatedCmt = delOneAtt.data.tasks.find((t) => t.id === card.id).comments[0];
+    assert.equal(updatedCmt.attachments.length, 1);
+    assert.equal(updatedCmt.attachments[0].id, img2b.id);
+    assert.equal((await fetch(`${BASE}${img2a.url}`, { headers: { Authorization: adminAuth } })).status, 404, 'Individually deleted comment image must be removed from storage');
+    assert.equal((await fetch(`${BASE}${img2b.url}`, { headers: { Authorization: adminAuth } })).status, 200, 'Remaining comment image must still exist');
+
+    // Deleting the comment itself cleans up the remaining image from storage
     await apiReq('DELETE', `/api/tasks/${card.id}/comments/${cId}`, adminAuth, {});
-    const afterCmtDel = await fetch(`${BASE}${img2.url}`, { headers: { Authorization: adminAuth } });
-    assert.equal(afterCmtDel.status, 404, 'Image on deleted comment must be deleted from storage');
+    assert.equal((await fetch(`${BASE}${img2b.url}`, { headers: { Authorization: adminAuth } })).status, 404, 'Remaining image on deleted comment must be deleted from storage');
+
+    // Deleting the sole image of an image-only comment removes both file from storage and empty comment
+    const imgOnly = await uploadImg('shot-only.webp');
+    const cOnlyRes = await apiReq('POST', `/api/tasks/${card.id}/comments`, adminAuth, {
+      text: '',
+      attachments: [{ id: imgOnly.id, url: imgOnly.url, name: imgOnly.name, mime: imgOnly.mime, size: imgOnly.size, isImage: true }],
+    });
+    const cOnlyId = cOnlyRes.data.tasks.find((t) => t.id === card.id).comments[0].id;
+    const delOnly = await apiReq('DELETE', `/api/tasks/${card.id}/comments/${cOnlyId}/attachments/${imgOnly.id}`, adminAuth, {});
+    assert.equal(delOnly.data.tasks.find((t) => t.id === card.id).comments.length, 0, 'Empty comment should be auto-removed when its sole attachment is deleted');
+    assert.equal((await fetch(`${BASE}${imgOnly.url}`, { headers: { Authorization: adminAuth } })).status, 404);
 
     // 3. Soft-delete keeps image in Trash, permanent purge deletes it from storage
     const img3 = await uploadImg('shot-trash.webp');

@@ -1190,6 +1190,41 @@ select.phase-status-sel.st-done { color: var(--done); background-color: var(--do
   gap: 8px;
   margin-top: 6px;
 }
+.cmt-att-item {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.cmt-att-del {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 99px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--text-sec);
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity .12s, background .12s, color .12s;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
+  z-index: 2;
+}
+.cmt-att-item:hover .cmt-att-del,
+.cmt-att-item:focus-within .cmt-att-del {
+  opacity: 1;
+}
+.cmt-att-del:hover {
+  background: var(--bad);
+  border-color: var(--bad);
+  color: #fff;
+}
 .cmt-att-img-btn {
   border: 1px solid var(--line);
   background: var(--panel-subtle);
@@ -1853,6 +1888,7 @@ select.scope-status-sel.col-clr-rose { color: #be123c; background-color: #fff1f2
   .tcard { padding-right: 52px; }
   .ne-media-bar { opacity: 1; pointer-events: auto; }
   .ne-file .ne-media-del { opacity: 1; }
+  .cmt-att-del { opacity: 1; }
 }
 
 /* ======================= TOAST & LIVE NOTIFICATIONS ======================= */
