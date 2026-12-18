@@ -394,6 +394,7 @@ function normalize(d) {
         user: str(c.user || c.role, 60) || 'user',
         text: str(c.text, 1000),
         attachments: normalizeAttachments(c.attachments),
+        mentions: Array.isArray(c.mentions) ? c.mentions.map((x) => str(x, 60)).filter(Boolean) : [],
         ts: typeof c.ts === 'string' ? c.ts : now(),
         via: c.via === 'mcp' ? 'mcp' : '',
         agent: str(c.agent, 60),
@@ -466,6 +467,7 @@ function normalize(d) {
       ...(Array.isArray(l.fields) && l.fields.length ? { fields: l.fields.map((x) => str(x, 40)).filter(Boolean) } : {}),
       ...(typeof l.phaseId === 'string' && l.phaseId ? { phaseId: str(l.phaseId, 60) } : {}),
       ...(typeof l.initialRange === 'string' && l.initialRange ? { initialRange: str(l.initialRange, 40) } : {}),
+      ...(Array.isArray(l.mentions) && l.mentions.length ? { mentions: l.mentions.map((x) => str(x, 60)).filter(Boolean) } : {}),
     }));
   const projectDesc = str(d.projectDesc, 2000);
   const projectLinks = Array.isArray(d.projectLinks)
@@ -1089,6 +1091,9 @@ function buildTeamsAdaptiveCard({ tenant, logEntry, parsed, task, phaseName, bas
     ? task.assignees
     : (Array.isArray(logEntry.assignees) ? logEntry.assignees : []);
   if (pics.length) facts.push({ title: 'PIC', value: pics.join(', ') });
+  if (Array.isArray(logEntry.mentions) && logEntry.mentions.length) {
+    facts.push({ title: 'Mention', value: logEntry.mentions.map((u) => `@${u}`).join(', ') });
+  }
   if (task && task.due) facts.push({ title: 'Deadline', value: task.due });
   if (facts.length) {
     body.push({ type: 'FactSet', spacing: 'Small', facts });
@@ -1545,6 +1550,7 @@ function addLog(text, user, taskId = null, meta = null) {
     ...(detailField ? { fields: [detailField] } : {}),
     ...(phaseId ? { phaseId } : {}),
     ...(meta && meta.prevRange ? { initialRange: meta.prevRange } : {}),
+    ...(meta && Array.isArray(meta.mentions) && meta.mentions.length ? { mentions: meta.mentions } : {}),
   };
   board.log.unshift(entry);
   if (board.log.length > LOG_LIMIT) board.log.length = LOG_LIMIT;
@@ -1565,21 +1571,54 @@ function allowedTenantsFor(username) {
   return all.filter((t) => list.includes(t.slug));
 }
 
-function usersForTenant(tenantSlug) {
-  const out = new Set();
+function userDirectoryForTenant(tenantSlug) {
+  const seen = new Set();
+  const list = [];
   // Anggota regular yang di-assign ke project ini terlebih dahulu
   for (const u of Object.values(store.users)) {
     if (u.role !== 'superadmin' && u.username !== SUPER_ADMIN_USER && Array.isArray(u.tenants) && u.tenants.includes(tenantSlug)) {
-      out.add(u.username);
+      if (!seen.has(u.username)) {
+        seen.add(u.username);
+        list.push({ username: u.username, role: 'user' });
+      }
     }
   }
-  // Lalu Admin / Super Admin
+  // Lalu semua Admin / Super Admin (bisa selalu di-tag di project mana pun)
   for (const u of Object.values(store.users)) {
     if (u.role === 'superadmin' || u.username === SUPER_ADMIN_USER) {
-      out.add(u.username);
+      if (!seen.has(u.username)) {
+        seen.add(u.username);
+        list.push({ username: u.username, role: 'superadmin' });
+      }
     }
   }
-  return Array.from(out);
+  if (SUPER_ADMIN_USER && !seen.has(SUPER_ADMIN_USER)) {
+    seen.add(SUPER_ADMIN_USER);
+    list.push({ username: SUPER_ADMIN_USER, role: 'superadmin' });
+  }
+  return list;
+}
+
+function usersForTenant(tenantSlug) {
+  return userDirectoryForTenant(tenantSlug).map((u) => u.username);
+}
+
+function extractMentions(text, tenantSlug) {
+  if (typeof text !== 'string' || !text.includes('@')) return [];
+  const allowed = usersForTenant(tenantSlug);
+  const byLower = new Map(allowed.map((u) => [u.toLowerCase(), u]));
+  const found = [];
+  const seen = new Set();
+  const re = /(?:^|[\s(])@([a-zA-Z0-9._-]{1,60})/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const canon = byLower.get(m[1].toLowerCase());
+    if (canon && !seen.has(canon)) {
+      seen.add(canon);
+      found.push(canon);
+    }
+  }
+  return found;
 }
 
 function signUser(username) {
@@ -1802,6 +1841,7 @@ function taskFields(b, base = {}) {
         user: str(c.user, 60) || 'user',
         text: str(c.text, 1000),
         attachments: normalizeAttachments(c.attachments),
+        mentions: Array.isArray(c.mentions) ? c.mentions.map((x) => str(x, 60)).filter(Boolean) : [],
         ts: typeof c.ts === 'string' ? c.ts : now(),
         via: c.via === 'mcp' ? 'mcp' : '',
         agent: str(c.agent, 60),
@@ -1878,8 +1918,12 @@ const stateWithMeta = (user, tenantSlug = getTenantSlug()) => {
   }
   const slug = t ? t.slug : '';
   const board = t ? t.board : { rev: 0, projectDesc: '', projectLinks: [], phases: [], tasks: [], changes: [], log: [] };
-  const tenantUsers = t ? usersForTenant(slug) : [];
-  if (t && user && !tenantUsers.includes(user)) tenantUsers.push(user);
+  const tenantUserDir = t ? userDirectoryForTenant(slug) : [];
+  const tenantUsers = tenantUserDir.map((u) => u.username);
+  if (t && user && !tenantUsers.includes(user)) {
+    tenantUsers.push(user);
+    tenantUserDir.push({ username: user, role: isSuperAdmin(user) ? 'superadmin' : 'user' });
+  }
 
   const { trash: _omittedTrash, teamsWebhook: _omittedTeams, ...boardPublic } = board;
   const teamsCfg = board.teamsWebhook || {};
@@ -1908,6 +1952,7 @@ const stateWithMeta = (user, tenantSlug = getTenantSlug()) => {
       isEnvSuperAdmin: user === SUPER_ADMIN_USER,
       authRequired: isAuthRequired(),
       users: tenantUsers,
+      userDirectory: tenantUserDir,
       mcpKeysCount: (store.users[user] && Array.isArray(store.users[user].mcpKeys)) ? store.users[user].mcpKeys.length : 0,
     },
   };
@@ -2179,7 +2224,12 @@ function queryNotifications({ user, scope = 'project', kind = 'all', q = '', lim
       const actor = parsed.actor || l.by || '';
       const isPic = Boolean(userLower && pics.some((p) => p.toLowerCase() === userLower));
       const isCommenter = Boolean(userLower && task && Array.isArray(task.comments) && task.comments.some((c) => (c.user || '').toLowerCase() === userLower));
-      const isMentioned = Boolean(userWordRe && userWordRe.test(l.text || ''));
+      const isMentioned = Boolean(
+        userLower && (
+          (Array.isArray(l.mentions) && l.mentions.some((m) => m.toLowerCase() === userLower)) ||
+          (userWordRe && userWordRe.test(l.text || ''))
+        ),
+      );
       const isByMe = Boolean(userLower && actor.toLowerCase() === userLower);
       const isRelatedToMe = isPic || isCommenter || isMentioned || isByMe;
 
@@ -2213,7 +2263,9 @@ function queryNotifications({ user, scope = 'project', kind = 'all', q = '', lim
         taskStatus: task ? task.status : '',
         phaseName: task ? (phaseMap.get(task.phaseId) || '') : '',
         assignees: pics,
+        mentions: Array.isArray(l.mentions) ? l.mentions : [],
         isPic,
+        isMentioned,
         isRelatedToMe,
         tenantSlug: t.slug,
         tenantName: t.name,
@@ -2828,17 +2880,20 @@ route('DELETE', '/api/tasks/:id/blockers/:bid', ({ params, user }) => {
 /* comments on task */
 route('POST', '/api/tasks/:id/comments', ({ params, body, user }) => {
   const ctx = getCtx();
+  const slug = getTenantSlug();
   const t = mustTask(params.id);
   const text = str(body.text, 1000);
   const attachments = normalizeAttachments(body.attachments);
   if (!text && !attachments.length) throw bad('Isi komentar atau lampiran tidak boleh kosong');
   const sender = user || str(body.user, 60) || 'user';
+  const mentions = extractMentions(text, slug);
   t.comments = t.comments || [];
   t.comments.push({
     id: uid(),
     user: sender,
     text,
     attachments,
+    mentions,
     ts: now(),
     via: ctx.via === 'mcp' ? 'mcp' : '',
     agent: ctx.via === 'mcp' ? str(ctx.agent, 60) : '',
@@ -2847,7 +2902,7 @@ route('POST', '/api/tasks/:id/comments', ({ params, body, user }) => {
   const logMsg = text
     ? `Komentar pada "${t.title}": "${str(text, 80)}"`
     : `Komentar pada "${t.title}": "Melampirkan ${attachments.length} file"`;
-  addLog(logMsg, sender, t.id);
+  addLog(logMsg, sender, t.id, mentions.length ? { mentions } : null);
   return saved(user);
 });
 

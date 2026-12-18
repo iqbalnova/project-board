@@ -279,20 +279,45 @@
     }
   }
 
+  function mentionableDirectory() {
+    const dir = (S.me && Array.isArray(S.me.userDirectory) && S.me.userDirectory.length)
+      ? S.me.userDirectory
+      : envUsers().map((u) => ({ username: u, role: u === 'admin' ? 'superadmin' : 'user' }));
+    return dir;
+  }
+
   function renderLinkedText(text) {
     const frag = document.createDocumentFragment();
-    const re = /(https?:\/\/[^\s<>")]+)/g;
+    const raw = String(text || '');
+    const knownUsers = new Set(mentionableDirectory().map((u) => u.username.toLowerCase()));
+    const meLower = ((S.me && S.me.user) || '').toLowerCase();
+    const re = /(https?:\/\/[^\s<>")]+)|((?:^|[\s(])@[a-zA-Z0-9._-]{1,60})/g;
     let last = 0;
     let m;
-    while ((m = re.exec(text)) !== null) {
-      if (m.index > last) frag.append(document.createTextNode(text.slice(last, m.index)));
-      const url = m[1];
-      let host = url;
-      try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (_) { /* ignore */ }
-      frag.append(h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', onclick: (e) => e.stopPropagation() }, `${host} ↗`));
+    while ((m = re.exec(raw)) !== null) {
+      if (m.index > last) frag.append(document.createTextNode(raw.slice(last, m.index)));
+      if (m[1]) {
+        const url = m[1];
+        let host = url;
+        try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (_) { /* ignore */ }
+        frag.append(h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', onclick: (e) => e.stopPropagation() }, `${host} ↗`));
+      } else if (m[2]) {
+        const chunk = m[2];
+        const atPos = chunk.indexOf('@');
+        const lead = chunk.slice(0, atPos);
+        const tag = chunk.slice(atPos);
+        const uname = tag.slice(1);
+        if (lead) frag.append(document.createTextNode(lead));
+        if (knownUsers.has(uname.toLowerCase())) {
+          const isMe = Boolean(meLower && uname.toLowerCase() === meLower);
+          frag.append(h('span', { class: 'mention-pill' + (isMe ? ' is-me' : ''), title: `Menyebut ${uname}` }, tag));
+        } else {
+          frag.append(document.createTextNode(tag));
+        }
+      }
       last = re.lastIndex;
     }
-    if (last < text.length) frag.append(document.createTextNode(text.slice(last)));
+    if (last < raw.length) frag.append(document.createTextNode(raw.slice(last)));
     return frag;
   }
 
@@ -1558,9 +1583,109 @@
       },
     });
 
+    // @Mention autocomplete (semua anggota project ini + Super Admin / Administrator)
+    const mentionList = mentionableDirectory();
+    const mentionMenu = h('div', { class: 'mention-menu', hidden: true });
+    let mentionOpen = false;
+    let mentionQuery = '';
+    let mentionStart = -1;
+    let mentionIdx = 0;
+
+    function filteredMentions() {
+      const q = mentionQuery.trim().toLowerCase();
+      if (!q) return mentionList;
+      return mentionList.filter((u) =>
+        u.username.toLowerCase().includes(q) ||
+        (u.role === 'superadmin' && ('admin'.includes(q) || 'superadmin'.includes(q) || 'administrator'.includes(q))),
+      );
+    }
+
+    function closeMention() {
+      mentionOpen = false;
+      mentionQuery = '';
+      mentionStart = -1;
+      mentionMenu.hidden = true;
+    }
+
+    function insertMention(username) {
+      const val = commentIn.value;
+      const curPos = commentIn.selectionStart != null ? commentIn.selectionStart : val.length;
+      const start = mentionStart >= 0 ? mentionStart : curPos;
+      const before = val.slice(0, start);
+      const after = val.slice(curPos);
+      const inserted = `@${username} `;
+      commentIn.value = before + inserted + after;
+      const nextPos = before.length + inserted.length;
+      commentIn.focus();
+      commentIn.setSelectionRange(nextPos, nextPos);
+      closeMention();
+    }
+
+    function renderMentionMenu() {
+      const list = filteredMentions();
+      if (!list.length) {
+        mentionMenu.replaceChildren(h('div', { class: 'mention-empty' }, 'Anggota tidak ditemukan'));
+        return;
+      }
+      if (mentionIdx >= list.length) mentionIdx = 0;
+      mentionMenu.replaceChildren(
+        h('div', { class: 'mention-head' }, 'Tag anggota project / Admin'),
+        ...list.map((u, idx) => h('button', {
+          type: 'button',
+          class: 'mention-item' + (idx === mentionIdx ? ' is-active' : ''),
+          onmousedown: (e) => {
+            e.preventDefault();
+            insertMention(u.username);
+          },
+        },
+        h('span', { class: 'comment-avatar ' + avatarTone(u.username) }, initials(u.username)),
+        h('span', { class: 'mention-uname' }, `@${u.username}`),
+        u.role === 'superadmin' && h('span', { class: 'mention-role-tag' }, 'Admin'))),
+      );
+    }
+
+    function checkMentionTrigger() {
+      const pos = commentIn.selectionStart != null ? commentIn.selectionStart : commentIn.value.length;
+      const before = commentIn.value.slice(0, pos);
+      const m = before.match(/(?:^|[\s(])@([a-zA-Z0-9._-]{0,40})$/);
+      if (m) {
+        mentionQuery = m[1];
+        mentionStart = pos - m[1].length - 1;
+        mentionOpen = true;
+        mentionIdx = 0;
+        renderMentionMenu();
+        mentionMenu.hidden = false;
+      } else if (mentionOpen) {
+        closeMention();
+      }
+    }
+
     const commentIn = h('input', {
-      placeholder: `Tulis komentar sebagai ${me}… (Enter kirim · Ctrl+V tempel screenshot)`,
+      placeholder: `Tulis komentar… (ketik @ untuk tag · Ctrl+V screenshot)`,
       maxlength: 1000,
+      oninput: () => checkMentionTrigger(),
+      onclick: () => checkMentionTrigger(),
+      onblur: () => setTimeout(() => closeMention(), 140),
+      onkeydown: (e) => {
+        if (!mentionOpen) return;
+        const list = filteredMentions();
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          mentionIdx = (mentionIdx + 1) % Math.max(1, list.length);
+          renderMentionMenu();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          mentionIdx = (mentionIdx - 1 + Math.max(1, list.length)) % Math.max(1, list.length);
+          renderMentionMenu();
+        } else if ((e.key === 'Enter' || e.key === 'Tab') && list.length) {
+          e.preventDefault();
+          insertMention(list[mentionIdx].username);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeMention();
+        }
+      },
       onpaste: (e) => {
         const dt = e.clipboardData;
         if (!dt) return;
@@ -1588,6 +1713,7 @@
       class: 'cmt-composer',
       onsubmit: safe(async (e) => {
         e.preventDefault();
+        closeMention();
         const text = commentIn.value.trim();
         if (!text && !pendingAtts.length) return;
         ui.drawerRefocusComment = true;
@@ -1597,6 +1723,7 @@
         });
       }),
     },
+    mentionMenu,
     pendingBar,
     h('div', { class: 'comment-form' },
       h('button', {
@@ -1605,6 +1732,23 @@
         title: 'Lampirkan gambar (otomatis kompres) atau file',
         onclick: () => cmtFileIn.click(),
       }, '📎'),
+      h('button', {
+        type: 'button',
+        class: 'btn xs ghost cmt-at-btn',
+        title: 'Tag anggota project atau Admin (@mention)',
+        onmousedown: (e) => e.preventDefault(),
+        onclick: () => {
+          const pos = commentIn.selectionStart != null ? commentIn.selectionStart : commentIn.value.length;
+          const before = commentIn.value.slice(0, pos);
+          const needSpace = before.length > 0 && !/[\s(]$/.test(before);
+          const ins = (needSpace ? ' ' : '') + '@';
+          commentIn.value = before + ins + commentIn.value.slice(pos);
+          const nextPos = pos + ins.length;
+          commentIn.focus();
+          commentIn.setSelectionRange(nextPos, nextPos);
+          checkMentionTrigger();
+        },
+      }, '@'),
       commentIn,
       h('button', { type: 'submit', class: 'btn xs primary' }, 'Kirim')),
     cmtFileIn);
@@ -2850,6 +2994,7 @@
           h('span', { class: 'inbox-target-title' }, targetLabel),
           it.taskId && h('span', { class: 'inbox-target-id' }, `#${it.taskId}`),
           liveStatus && it.kind !== 'status' && h('span', { class: 'inbox-mini-st st-' + it.taskStatus }, liveStatus),
+          it.isMentioned && h('span', { class: 'inbox-mention-tag' }, '@Mention'),
           it.isPic && h('span', { class: 'inbox-pic-tag' }, 'PIC')),
         renderDetailBlock(it),
         (multiProjects || it.phaseName) && h('div', { class: 'inbox-submeta' },

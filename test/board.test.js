@@ -812,6 +812,46 @@ describe('Project Board — Security, Backlog, Soft-Delete, MCP & Concurrency', 
     assert.equal(afterDraftDel.status, 404);
   });
 
+  it('supports @mentions for project members and super admins in comments, Inbox, and Teams', async () => {
+    const adminAuth = basic('admin', 'admin-secret');
+    const dev2Auth = basic('dev2', 'devpass456');
+
+    // Create a project where ONLY dev2 is a member (dev1 is NOT a member), while super admin (admin) is always taggable
+    const createProj = await apiReq('POST', '/api/admin/tenants', adminAuth, {
+      name: 'Mention Squad',
+      members: ['dev2'],
+    });
+    assert.equal(createProj.status, 200);
+    const slug = createProj.data.overview.tenants.find((t) => t.name === 'Mention Squad').slug;
+
+    // dev2 fetches state -> userDirectory contains dev2 (user) + admin (superadmin), NOT dev1
+    const st = await apiReq('GET', '/api/state', dev2Auth, null, { 'X-Tenant': slug });
+    assert.equal(st.status, 200);
+    const dir = st.data.me.userDirectory || [];
+    assert.ok(dir.some((u) => u.username === 'dev2' && u.role === 'user'));
+    assert.ok(dir.some((u) => u.username === 'admin' && u.role === 'superadmin'));
+    assert.ok(!dir.some((u) => u.username === 'dev1'), 'Non-member user must not be taggable in this project');
+
+    const phaseId = st.data.phases[0].id;
+    const tRes = await apiReq('POST', '/api/tasks', dev2Auth, { phaseId, title: 'Review PR Mention', status: 'review' }, { 'X-Tenant': slug });
+    const card = tRes.data.tasks.find((t) => t.title === 'Review PR Mention');
+
+    // Post comment mentioning @admin, @dev2, and outsider @dev1 -> only valid project members + superadmin stored
+    const cRes = await apiReq('POST', `/api/tasks/${card.id}/comments`, dev2Auth, {
+      text: 'Tolong cek ya @admin dan @dev2 (bukan @dev1)',
+    }, { 'X-Tenant': slug });
+    assert.equal(cRes.status, 200);
+    const cmt = cRes.data.tasks.find((t) => t.id === card.id).comments[0];
+    assert.deepEqual(cmt.mentions, ['admin', 'dev2']);
+
+    // Super admin sees it in Inbox "Untuk Saya" with isMentioned: true
+    const adminMine = await apiReq('GET', '/api/notifications?scope=mine', adminAuth, null, { 'X-Tenant': slug });
+    const mItem = adminMine.data.items.find((x) => x.taskId === card.id && x.kind === 'comment');
+    assert.ok(mItem);
+    assert.equal(mItem.isMentioned, true);
+    assert.deepEqual(mItem.mentions, ['admin', 'dev2']);
+  });
+
   it('rate limits brute-force login attempts with 429', async () => {
     let hit429 = false;
     for (let i = 0; i < 8; i++) {
